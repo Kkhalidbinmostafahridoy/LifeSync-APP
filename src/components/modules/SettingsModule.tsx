@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { Database, Download, RotateCcw, Save, Trash2, Upload } from 'lucide-react';
+import { Database, Download, RotateCcw, Save, Server, Trash2, Upload } from 'lucide-react';
+import { useAuth } from '../../context/AuthContext.tsx';
 import { useLifeSync } from '../../context/LifeSyncContext.tsx';
 import type { LifeSyncStore } from '../../types/lifesync.ts';
 import { apiRequest } from '../../utils/apiClient.ts';
@@ -11,7 +12,32 @@ interface BackupEntry {
 }
 
 export const SettingsModule: React.FC = () => {
-  const { store, updateStore, loadDemoData, clearDemoData, restoreSnapshot } = useLifeSync();
+  const { store, updateStore, loadDemoData, clearDemoData, restoreSnapshot, connectionMode } = useLifeSync();
+  const { serverUrl, saveServerUrl, checkConnection } = useAuth();
+  const [serverDraft, setServerDraft] = useState(serverUrl);
+  const [serverStatus, setServerStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const [testingServer, setTestingServer] = useState(false);
+
+  useEffect(() => {
+    setServerDraft(serverUrl);
+  }, [serverUrl]);
+
+  const handleSaveOptionalServer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setServerStatus(null);
+    const saved = saveServerUrl(serverDraft);
+    if (!saved.ok) {
+      setServerStatus({ ok: false, text: saved.error || 'Enter a valid https:// server URL.' });
+      return;
+    }
+    setTestingServer(true);
+    try {
+      const check = await checkConnection();
+      setServerStatus({ ok: check.ok, text: check.message });
+    } finally {
+      setTestingServer(false);
+    }
+  };
 
   const [userName, setUserName] = useState(store.settings.userName);
   const [commuteMinutes, setCommuteMinutes] = useState(store.settings.commuteMinutes);
@@ -343,6 +369,47 @@ export const SettingsModule: React.FC = () => {
               </div>
             ))}
           </div>
+        )}
+      </section>
+
+      {/* Optional Remote Server Sync */}
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3">
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <Server className="w-4 h-4 text-slate-500 shrink-0 mt-0.5" />
+            <div>
+              <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                Server Sync (Optional)
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {connectionMode === 'server'
+                  ? 'Connected to live server database.'
+                  : 'Currently saving directly on this device. Enter a live HTTPS server URL only if you want multi-device sync.'}
+              </p>
+            </div>
+          </div>
+        </div>
+        <form onSubmit={(e) => void handleSaveOptionalServer(e)} className="flex flex-col sm:flex-row gap-2">
+          <input
+            type="text"
+            inputMode="url"
+            value={serverDraft}
+            onChange={(e) => setServerDraft(e.target.value)}
+            placeholder="https://your-lifesync-server.com"
+            className="flex-1 min-w-0 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono"
+          />
+          <button
+            type="submit"
+            disabled={testingServer}
+            className="px-4 py-2 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold shrink-0 disabled:opacity-60"
+          >
+            {testingServer ? 'Testing...' : 'Save & Test'}
+          </button>
+        </form>
+        {serverStatus && (
+          <p className={`text-xs font-medium ${serverStatus.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+            {serverStatus.text}
+          </p>
         )}
       </section>
 

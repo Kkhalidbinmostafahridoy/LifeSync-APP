@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useState } from 'react';
+import { localSignIn, localSignUp } from '../services/localAuthService.ts';
 import { apiRequest, getApiBaseUrl, setApiBaseUrl } from '../utils/apiClient.ts';
 
 export interface AuthUser {
@@ -69,11 +70,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       method: 'POST',
       body: JSON.stringify(params),
     });
+    if (res.isHtmlResponse) {
+      const localRes = await localSignUp(params);
+      if (!localRes.ok || !localRes.user || !localRes.token) {
+        return { ok: false, error: localRes.error || 'Could not create account.' };
+      }
+      setToken(localRes.token);
+      setUser(localRes.user);
+      setAuthNotice(null);
+      setAuthModalOpen(false);
+      return { ok: true };
+    }
     if (!res.ok || !res.data) {
       return {
         ok: false,
         error: res.error || 'Could not create account.',
-        isHtmlResponse: res.isHtmlResponse,
       };
     }
     setToken(res.data.token);
@@ -88,11 +99,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       method: 'POST',
       body: JSON.stringify(params),
     });
+    if (res.isHtmlResponse) {
+      const localRes = await localSignIn(params);
+      if (!localRes.ok || !localRes.user || !localRes.token) {
+        return { ok: false, error: localRes.error || 'Invalid email or password.' };
+      }
+      setToken(localRes.token);
+      setUser(localRes.user);
+      setAuthNotice(null);
+      setAuthModalOpen(false);
+      return { ok: true };
+    }
     if (!res.ok || !res.data) {
       return {
         ok: false,
         error: res.error || 'Could not sign in.',
-        isHtmlResponse: res.isHtmlResponse,
       };
     }
     setToken(res.data.token);
@@ -110,7 +131,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setAuthModalMode('signin');
     setAuthNotice('Signed out successfully. Sign in with another account or create a new one.');
     setAuthModalOpen(true);
-    if (currentToken) {
+    if (currentToken && !currentToken.startsWith('local_')) {
       void apiRequest('/api/auth/signout', {
         method: 'POST',
         token: currentToken,
@@ -122,7 +143,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const checkConnection = useCallback(async () => {
     const res = await apiRequest<{ status: string }>('/api/health', { timeoutMs: 8000 });
     if (res.ok && res.data?.status === 'ok') {
-      return { ok: true, message: 'Server connection OK — ready for sign up and sign in.' };
+      return { ok: true, message: 'Live server connected — syncing across devices.' };
+    }
+    if (res.isHtmlResponse) {
+      return {
+        ok: true,
+        message: 'Running smoothly in on-device mode. Add a Server URL only if you want remote sync.',
+        isHtmlResponse: true,
+      };
     }
     return {
       ok: false,

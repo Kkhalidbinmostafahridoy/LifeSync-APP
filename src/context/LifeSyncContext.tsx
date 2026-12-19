@@ -19,6 +19,25 @@ import type {
   SmartAlarm,
   UnscheduledOverflowTask,
 } from '../types/lifesync.ts';
+import {
+  localActivateShiftRoutine,
+  localCheckIn,
+  localCheckOut,
+  localClearDemoData,
+  localConfirmDailyAttendance,
+  localEndBreak,
+  localGenerateRoutinePlan,
+  localLoadDemoData,
+  localRecordPcEvent,
+  localRescheduleWithException,
+  localResetRoutineTemplates,
+  localReviewCorrection,
+  localSaveRoutineTemplate,
+  localStartBreak,
+  localSubmitCorrection,
+  localSyncAutonomousRoutine,
+  localTriggerImHome,
+} from '../services/localStoreActions.ts';
 import { apiRequest, SERVER_URL_CHANGED_EVENT } from '../utils/apiClient.ts';
 import { getDhakaDateStr } from '../utils/dhakaTime.ts';
 
@@ -254,6 +273,9 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const syncAutonomousRoutine = useCallback(async (forceIfConfirmed = false) => {
     if (connectionModeRef.current === 'local') {
+      const next = localSyncAutonomousRoutine(storeRef.current, forceIfConfirmed);
+      setStore(next);
+      writeOfflineStore(next);
       return;
     }
     setError(null);
@@ -268,6 +290,9 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (res.isHtmlResponse) {
         setNeedsServerConfig(true);
         setConnectionMode('local');
+        const next = localSyncAutonomousRoutine(storeRef.current, forceIfConfirmed);
+        setStore(next);
+        writeOfflineStore(next);
         return;
       }
       setError(res.error || 'Failed to sync autonomous routine');
@@ -348,128 +373,276 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const guardian = useMemo(() => evaluateAttendanceGuardian(store, now), [store, now]);
   const autonomous = useMemo(() => evaluateAutonomousRoutineState(store, now), [store, now]);
 
+  const applyLocalStore = useCallback((next: LifeSyncStore) => {
+    setStore(next);
+    writeOfflineStore(next);
+  }, []);
+
   const checkIn = useCallback(async (shiftId?: string, notes?: string) => {
     setError(null);
+    if (connectionModeRef.current === 'local') {
+      const localRes = localCheckIn(storeRef.current, shiftId, notes);
+      if (!localRes.ok || !localRes.store) {
+        const msg = localRes.error || 'Check-in failed';
+        setError(msg);
+        throw new Error(msg);
+      }
+      applyLocalStore(localRes.store);
+      if (localRes.store.settings.soundAlertsEnabled) playSuccessTone();
+      return;
+    }
     const res = await apiRequest<{ store: LifeSyncStore }>('/api/attendance/checkin', {
       method: 'POST',
       body: JSON.stringify({ shiftId, notes }),
     });
+    if (res.isHtmlResponse) {
+      setNeedsServerConfig(true);
+      setConnectionMode('local');
+      const localRes = localCheckIn(storeRef.current, shiftId, notes);
+      if (!localRes.ok || !localRes.store) {
+        const msg = localRes.error || 'Check-in failed';
+        setError(msg);
+        throw new Error(msg);
+      }
+      applyLocalStore(localRes.store);
+      if (localRes.store.settings.soundAlertsEnabled) playSuccessTone();
+      return;
+    }
     if (!res.ok || !res.data?.store) {
       const msg = res.error || 'Check-in failed';
       setError(msg);
       throw new Error(msg);
     }
-    setStore(res.data.store);
+    applyLocalStore(res.data.store);
     if (res.data.store.settings.soundAlertsEnabled) playSuccessTone();
-  }, []);
+  }, [applyLocalStore]);
 
   const checkOut = useCallback(async (notes?: string) => {
     setError(null);
+    if (connectionModeRef.current === 'local') {
+      const localRes = localCheckOut(storeRef.current, notes);
+      if (!localRes.ok || !localRes.store) {
+        const msg = localRes.error || 'Check-out failed';
+        setError(msg);
+        throw new Error(msg);
+      }
+      applyLocalStore(localRes.store);
+      if (localRes.store.settings.soundAlertsEnabled) playSuccessTone();
+      return;
+    }
     const res = await apiRequest<{ store: LifeSyncStore }>('/api/attendance/checkout', {
       method: 'POST',
       body: JSON.stringify({ notes }),
     });
+    if (res.isHtmlResponse) {
+      setNeedsServerConfig(true);
+      setConnectionMode('local');
+      const localRes = localCheckOut(storeRef.current, notes);
+      if (!localRes.ok || !localRes.store) {
+        const msg = localRes.error || 'Check-out failed';
+        setError(msg);
+        throw new Error(msg);
+      }
+      applyLocalStore(localRes.store);
+      if (localRes.store.settings.soundAlertsEnabled) playSuccessTone();
+      return;
+    }
     if (!res.ok || !res.data?.store) {
       const msg = res.error || 'Check-out failed';
       setError(msg);
       throw new Error(msg);
     }
-    setStore(res.data.store);
+    applyLocalStore(res.data.store);
     if (res.data.store.settings.soundAlertsEnabled) playSuccessTone();
-  }, []);
+  }, [applyLocalStore]);
 
   const confirmDailyAttendance = useCallback(async (date: string) => {
     setError(null);
+    if (connectionModeRef.current === 'local') {
+      applyLocalStore(localConfirmDailyAttendance(storeRef.current, date));
+      return;
+    }
     const res = await apiRequest<{ store: LifeSyncStore }>('/api/attendance/confirm', {
       method: 'POST',
       body: JSON.stringify({ date }),
     });
-    if (res.ok && res.data?.store) setStore(res.data.store);
-    else if (!res.ok) setError(res.error || 'Failed to confirm attendance');
-  }, []);
+    if (res.isHtmlResponse) {
+      setNeedsServerConfig(true);
+      setConnectionMode('local');
+      applyLocalStore(localConfirmDailyAttendance(storeRef.current, date));
+    } else if (res.ok && res.data?.store) {
+      applyLocalStore(res.data.store);
+    } else if (!res.ok) {
+      setError(res.error || 'Failed to confirm attendance');
+    }
+  }, [applyLocalStore]);
 
   const startBreak = useCallback(async (label?: string) => {
     setError(null);
+    if (connectionModeRef.current === 'local') {
+      const localRes = localStartBreak(storeRef.current, label);
+      if (!localRes.ok || !localRes.store) {
+        setError(localRes.error || 'Failed to start break');
+        return;
+      }
+      applyLocalStore(localRes.store);
+      return;
+    }
     const res = await apiRequest<{ store: LifeSyncStore }>('/api/attendance/break/start', {
       method: 'POST',
       body: JSON.stringify({ label }),
     });
+    if (res.isHtmlResponse) {
+      setNeedsServerConfig(true);
+      setConnectionMode('local');
+      const localRes = localStartBreak(storeRef.current, label);
+      if (localRes.ok && localRes.store) applyLocalStore(localRes.store);
+      else setError(localRes.error || 'Failed to start break');
+      return;
+    }
     if (!res.ok || !res.data?.store) {
       setError(res.error || 'Failed to start break');
       return;
     }
-    setStore(res.data.store);
-  }, []);
+    applyLocalStore(res.data.store);
+  }, [applyLocalStore]);
 
   const endBreak = useCallback(async () => {
     setError(null);
+    if (connectionModeRef.current === 'local') {
+      const localRes = localEndBreak(storeRef.current);
+      if (!localRes.ok || !localRes.store) {
+        setError(localRes.error || 'Failed to end break');
+        return;
+      }
+      applyLocalStore(localRes.store);
+      return;
+    }
     const res = await apiRequest<{ store: LifeSyncStore }>('/api/attendance/break/end', {
       method: 'POST',
     });
+    if (res.isHtmlResponse) {
+      setNeedsServerConfig(true);
+      setConnectionMode('local');
+      const localRes = localEndBreak(storeRef.current);
+      if (localRes.ok && localRes.store) applyLocalStore(localRes.store);
+      else setError(localRes.error || 'Failed to end break');
+      return;
+    }
     if (!res.ok || !res.data?.store) {
       setError(res.error || 'Failed to end break');
       return;
     }
-    setStore(res.data.store);
-  }, []);
+    applyLocalStore(res.data.store);
+  }, [applyLocalStore]);
 
   const submitCorrection: LifeSyncContextValue['submitCorrection'] = useCallback(async (payload) => {
     setError(null);
+    if (connectionModeRef.current === 'local') {
+      applyLocalStore(localSubmitCorrection(storeRef.current, payload));
+      return;
+    }
     const res = await apiRequest<{ store: LifeSyncStore }>('/api/attendance/correct', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+    if (res.isHtmlResponse) {
+      setNeedsServerConfig(true);
+      setConnectionMode('local');
+      applyLocalStore(localSubmitCorrection(storeRef.current, payload));
+      return;
+    }
     if (!res.ok || !res.data?.store) {
       const msg = res.error || 'Failed to apply correction';
       setError(msg);
       throw new Error(msg);
     }
-    setStore(res.data.store);
-  }, []);
+    applyLocalStore(res.data.store);
+  }, [applyLocalStore]);
 
   const reviewCorrection = useCallback(
     async (correctionId: string, decision: 'approved' | 'rejected') => {
       setError(null);
+      if (connectionModeRef.current === 'local') {
+        applyLocalStore(localReviewCorrection(storeRef.current, correctionId, decision));
+        return;
+      }
       const res = await apiRequest<{ store: LifeSyncStore }>('/api/attendance/correction-review', {
         method: 'POST',
         body: JSON.stringify({ correctionId, decision }),
       });
-      if (res.ok && res.data?.store) setStore(res.data.store);
-      else if (!res.ok) setError(res.error || 'Failed to review correction');
+      if (res.isHtmlResponse) {
+        setNeedsServerConfig(true);
+        setConnectionMode('local');
+        applyLocalStore(localReviewCorrection(storeRef.current, correctionId, decision));
+      } else if (res.ok && res.data?.store) {
+        applyLocalStore(res.data.store);
+      } else if (!res.ok) {
+        setError(res.error || 'Failed to review correction');
+      }
     },
-    [],
+    [applyLocalStore],
   );
 
   const recordPcEvent = useCallback(
     async (eventType: PcSystemEvent['eventType'], details?: string) => {
+      if (connectionModeRef.current === 'local') {
+        applyLocalStore(localRecordPcEvent(storeRef.current, eventType, details));
+        return;
+      }
       const res = await apiRequest<{ store: LifeSyncStore }>('/api/system/pc-event', {
         method: 'POST',
         body: JSON.stringify({ eventType, details }),
       });
-      if (res.ok && res.data?.store) {
-        setStore(res.data.store);
+      if (res.isHtmlResponse) {
+        setNeedsServerConfig(true);
+        setConnectionMode('local');
+        applyLocalStore(localRecordPcEvent(storeRef.current, eventType, details));
+      } else if (res.ok && res.data?.store) {
+        applyLocalStore(res.data.store);
       }
     },
-    [],
+    [applyLocalStore],
   );
 
   const triggerImHome = useCallback(async (commuteId?: string) => {
     setError(null);
+    if (connectionModeRef.current === 'local') {
+      const next = localTriggerImHome(storeRef.current, commuteId);
+      applyLocalStore(next);
+      if (next.settings.soundAlertsEnabled) playSuccessTone();
+      return;
+    }
     const res = await apiRequest<{ store: LifeSyncStore }>('/api/commute/im-home', {
       method: 'POST',
       body: JSON.stringify({ commuteId }),
     });
-    if (res.ok && res.data?.store) {
-      setStore(res.data.store);
+    if (res.isHtmlResponse) {
+      setNeedsServerConfig(true);
+      setConnectionMode('local');
+      const next = localTriggerImHome(storeRef.current, commuteId);
+      applyLocalStore(next);
+      if (next.settings.soundAlertsEnabled) playSuccessTone();
+    } else if (res.ok && res.data?.store) {
+      applyLocalStore(res.data.store);
       if (res.data.store.settings.soundAlertsEnabled) playSuccessTone();
     } else if (!res.ok) {
       setError(res.error || 'Failed to trigger home arrival');
     }
-  }, []);
+  }, [applyLocalStore]);
 
   const activateShiftRoutine: LifeSyncContextValue['activateShiftRoutine'] = useCallback(
     async (payload) => {
       setError(null);
+      if (connectionModeRef.current === 'local') {
+        const localRes = localActivateShiftRoutine(storeRef.current, payload);
+        if (!localRes.requiresConfirmation) applyLocalStore(localRes.store);
+        return {
+          requiresConfirmation: localRes.requiresConfirmation,
+          impact: localRes.impact,
+          plan: localRes.plan,
+        };
+      }
       const res = await apiRequest<{
         requiresConfirmation?: boolean;
         impact: ShiftActivationImpact;
@@ -479,13 +652,24 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         method: 'POST',
         body: JSON.stringify(payload),
       });
+      if (res.isHtmlResponse) {
+        setNeedsServerConfig(true);
+        setConnectionMode('local');
+        const localRes = localActivateShiftRoutine(storeRef.current, payload);
+        if (!localRes.requiresConfirmation) applyLocalStore(localRes.store);
+        return {
+          requiresConfirmation: localRes.requiresConfirmation,
+          impact: localRes.impact,
+          plan: localRes.plan,
+        };
+      }
       if (!res.ok || !res.data) {
         const msg = res.error || 'Failed to activate shift routine';
         setError(msg);
         throw new Error(msg);
       }
       if (!res.data.requiresConfirmation && res.data.store) {
-        setStore(res.data.store);
+        applyLocalStore(res.data.store);
       }
       return {
         requiresConfirmation: Boolean(res.data.requiresConfirmation),
@@ -493,12 +677,17 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         plan: res.data.plan ?? null,
       };
     },
-    [],
+    [applyLocalStore],
   );
 
   const generateRoutinePlan: LifeSyncContextValue['generateRoutinePlan'] = useCallback(
     async (payload) => {
       setError(null);
+      if (connectionModeRef.current === 'local') {
+        const localRes = localGenerateRoutinePlan(storeRef.current, payload);
+        applyLocalStore(localRes.store);
+        return localRes.plan;
+      }
       const res = await apiRequest<{ plan: PlannerGenerationResult; store?: LifeSyncStore }>(
         '/api/routines/generate',
         {
@@ -506,20 +695,32 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           body: JSON.stringify(payload),
         },
       );
+      if (res.isHtmlResponse) {
+        setNeedsServerConfig(true);
+        setConnectionMode('local');
+        const localRes = localGenerateRoutinePlan(storeRef.current, payload);
+        applyLocalStore(localRes.store);
+        return localRes.plan;
+      }
       if (!res.ok || !res.data) {
         const msg = res.error || 'Failed to generate daily schedule';
         setError(msg);
         throw new Error(msg);
       }
-      if (res.data.store) setStore(res.data.store);
+      if (res.data.store) applyLocalStore(res.data.store);
       return res.data.plan;
     },
-    [],
+    [applyLocalStore],
   );
 
   const rescheduleWithException: LifeSyncContextValue['rescheduleWithException'] = useCallback(
     async (payload) => {
       setError(null);
+      if (connectionModeRef.current === 'local') {
+        const localRes = localRescheduleWithException(storeRef.current, payload);
+        applyLocalStore(localRes.store);
+        return { plan: localRes.plan, rescheduleResult: localRes.rescheduleResult };
+      }
       const res = await apiRequest<{
         plan: PlannerGenerationResult;
         rescheduleResult: RescheduleResponse['rescheduleResult'];
@@ -528,23 +729,34 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         method: 'POST',
         body: JSON.stringify(payload),
       });
+      if (res.isHtmlResponse) {
+        setNeedsServerConfig(true);
+        setConnectionMode('local');
+        const localRes = localRescheduleWithException(storeRef.current, payload);
+        applyLocalStore(localRes.store);
+        return { plan: localRes.plan, rescheduleResult: localRes.rescheduleResult };
+      }
       if (!res.ok || !res.data) {
         const msg = res.error || 'Failed to rebalance schedule';
         setError(msg);
         throw new Error(msg);
       }
-      if (res.data.store) setStore(res.data.store);
+      if (res.data.store) applyLocalStore(res.data.store);
       return {
         plan: res.data.plan,
         rescheduleResult: res.data.rescheduleResult,
       };
     },
-    [],
+    [applyLocalStore],
   );
 
   const saveRoutineTemplate = useCallback(
     async (template: ShiftRoutineTemplate, regenerateToday = true) => {
       setError(null);
+      if (connectionModeRef.current === 'local') {
+        applyLocalStore(localSaveRoutineTemplate(storeRef.current, template, regenerateToday));
+        return;
+      }
       const res = await apiRequest<{ store?: LifeSyncStore }>(
         `/api/routines/templates/${encodeURIComponent(template.id)}`,
         {
@@ -552,27 +764,41 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           body: JSON.stringify({ ...template, regenerateToday }),
         },
       );
+      if (res.isHtmlResponse) {
+        setNeedsServerConfig(true);
+        setConnectionMode('local');
+        applyLocalStore(localSaveRoutineTemplate(storeRef.current, template, regenerateToday));
+        return;
+      }
       if (!res.ok) {
         const msg = res.error || 'Failed to save routine template';
         setError(msg);
         throw new Error(msg);
       }
-      if (res.data?.store) setStore(res.data.store);
+      if (res.data?.store) applyLocalStore(res.data.store);
     },
-    [],
+    [applyLocalStore],
   );
 
   const resetRoutineTemplates = useCallback(async () => {
     setError(null);
+    if (connectionModeRef.current === 'local') {
+      applyLocalStore(localResetRoutineTemplates(storeRef.current));
+      return;
+    }
     const res = await apiRequest<{ store?: LifeSyncStore }>('/api/routines/templates/reset', {
       method: 'POST',
     });
-    if (res.ok && res.data?.store) {
-      setStore(res.data.store);
+    if (res.isHtmlResponse) {
+      setNeedsServerConfig(true);
+      setConnectionMode('local');
+      applyLocalStore(localResetRoutineTemplates(storeRef.current));
+    } else if (res.ok && res.data?.store) {
+      applyLocalStore(res.data.store);
     } else if (!res.ok) {
       setError(res.error || 'Failed to reset templates');
     }
-  }, []);
+  }, [applyLocalStore]);
 
   const toggleTheme = useCallback(() => {
     updateStore((prev) => ({
@@ -605,22 +831,52 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   );
 
   const loadDemoData = useCallback(async () => {
+    if (connectionModeRef.current === 'local') {
+      applyLocalStore(localLoadDemoData());
+      return;
+    }
     const res = await apiRequest<LifeSyncStore>('/api/demo/load', { method: 'POST' });
-    if (res.ok && res.data) setStore(res.data);
-  }, []);
+    if (res.isHtmlResponse) {
+      setNeedsServerConfig(true);
+      setConnectionMode('local');
+      applyLocalStore(localLoadDemoData());
+    } else if (res.ok && res.data) {
+      applyLocalStore(res.data);
+    }
+  }, [applyLocalStore]);
 
   const clearDemoData = useCallback(async () => {
+    if (connectionModeRef.current === 'local') {
+      applyLocalStore(localClearDemoData());
+      return;
+    }
     const res = await apiRequest<LifeSyncStore>('/api/demo/clear', { method: 'POST' });
-    if (res.ok && res.data) setStore(res.data);
-  }, []);
+    if (res.isHtmlResponse) {
+      setNeedsServerConfig(true);
+      setConnectionMode('local');
+      applyLocalStore(localClearDemoData());
+    } else if (res.ok && res.data) {
+      applyLocalStore(res.data);
+    }
+  }, [applyLocalStore]);
 
   const restoreSnapshot = useCallback(async (snapshot: LifeSyncStore) => {
+    if (connectionModeRef.current === 'local') {
+      applyLocalStore(snapshot);
+      return;
+    }
     const res = await apiRequest<LifeSyncStore>('/api/backups/restore', {
       method: 'POST',
       body: JSON.stringify({ snapshot }),
     });
-    if (res.ok && res.data) setStore(res.data);
-  }, []);
+    if (res.isHtmlResponse) {
+      setNeedsServerConfig(true);
+      setConnectionMode('local');
+      applyLocalStore(snapshot);
+    } else if (res.ok && res.data) {
+      applyLocalStore(res.data);
+    }
+  }, [applyLocalStore]);
 
   return (
     <LifeSyncContext.Provider

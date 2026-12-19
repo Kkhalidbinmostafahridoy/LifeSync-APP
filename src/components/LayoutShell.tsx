@@ -21,7 +21,6 @@ import {
   Mail,
   LogIn,
   LogOut,
-  Server,
   UserCircle2,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
@@ -93,45 +92,15 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
     toggleTheme,
     error,
     clearError,
-    needsServerConfig,
-    serverNoticeDismissed,
-    dismissServerNotice,
-    retryConnection,
     activeRingingAlarm,
     dismissRingingAlarm,
     snoozeRingingAlarm,
     updateStore,
   } = useLifeSync();
-  const { user, openAuthModal, signOut, serverUrl, saveServerUrl } = useAuth();
+  const { user, openAuthModal, signOut } = useAuth();
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notifDrawerOpen, setNotifDrawerOpen] = useState(false);
-  const [inlineServerDraft, setInlineServerDraft] = useState(serverUrl);
-  const [inlineServerErr, setInlineServerErr] = useState<string | null>(null);
-  const [connectingServer, setConnectingServer] = useState(false);
-
-  React.useEffect(() => {
-    setInlineServerDraft(serverUrl);
-  }, [serverUrl]);
-
-  const handleInlineConnect = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setInlineServerErr(null);
-    setConnectingServer(true);
-    try {
-      const saved = saveServerUrl(inlineServerDraft);
-      if (!saved.ok) {
-        setInlineServerErr(saved.error || 'Enter a valid https:// server URL.');
-        return;
-      }
-      const res = await retryConnection();
-      if (!res.ok) {
-        setInlineServerErr(res.error || 'Could not reach a live LifeSync server at that URL.');
-      }
-    } finally {
-      setConnectingServer(false);
-    }
-  };
 
   const unreadCount = store.notifications.filter((n) => !n.read && !n.dismissed).length;
   const isDark = store.settings.theme === 'dark';
@@ -390,59 +359,6 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
             </button>
           </div>
         </header>
-
-        {/* Actionable Server URL Setup Card when running without a live API server */}
-        {needsServerConfig && !serverNoticeDismissed && (
-          <div className="mx-4 sm:mx-6 mt-4 p-4 rounded-xl bg-amber-50 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800/80 space-y-3 text-xs text-amber-900 dark:text-amber-100">
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-start gap-2.5 min-w-0">
-                <Server className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
-                <div className="space-y-0.5 min-w-0">
-                  <p className="font-semibold text-sm">Running in On-Device Mode</p>
-                  <p className="text-amber-800 dark:text-amber-200/90 leading-relaxed">
-                    No live LifeSync server responded here. Your changes save safely on this phone. Enter your live HTTPS server URL below to sync and use accounts.
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={dismissServerNotice}
-                className="px-2 py-1 text-xs font-medium rounded hover:bg-amber-100 dark:hover:bg-amber-900/60 shrink-0"
-              >
-                Dismiss
-              </button>
-            </div>
-            <form onSubmit={(e) => void handleInlineConnect(e)} className="flex flex-col sm:flex-row gap-2">
-              <input
-                type="text"
-                inputMode="url"
-                value={inlineServerDraft}
-                onChange={(e) => setInlineServerDraft(e.target.value)}
-                placeholder="https://your-lifesync-server.com"
-                className="flex-1 min-w-0 px-3 py-2 rounded-lg border border-amber-300 dark:border-amber-800 bg-white dark:bg-slate-950 text-slate-900 dark:text-white text-xs font-mono"
-              />
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="submit"
-                  disabled={connectingServer || !inlineServerDraft.trim()}
-                  className="px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-semibold whitespace-nowrap"
-                >
-                  {connectingServer ? 'Connecting...' : 'Save & Connect'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => openAuthModal('signin')}
-                  className="px-3 py-2 rounded-lg border border-amber-300 dark:border-amber-700 hover:bg-amber-100 dark:hover:bg-amber-900/50 font-medium whitespace-nowrap"
-                >
-                  Account
-                </button>
-              </div>
-            </form>
-            {inlineServerErr && (
-              <p className="text-[11px] font-medium text-rose-700 dark:text-rose-300">{inlineServerErr}</p>
-            )}
-          </div>
-        )}
 
         {/* Global Error Banner */}
         {error && (

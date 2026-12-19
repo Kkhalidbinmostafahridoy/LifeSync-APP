@@ -12,8 +12,6 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
-import { useLifeSync } from '../context/LifeSyncContext.tsx';
-import { isLikelyStaticApkShell } from '../utils/apiClient.ts';
 
 export const AuthModal: React.FC = () => {
   const {
@@ -27,7 +25,6 @@ export const AuthModal: React.FC = () => {
     signUp,
     checkConnection,
   } = useAuth();
-  const { needsServerConfig } = useLifeSync();
   const [mode, setMode] = useState<'signin' | 'signup'>(authModalMode);
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -47,10 +44,7 @@ export const AuthModal: React.FC = () => {
     setConnStatus(null);
     setServerDraft(serverUrl);
     setServerSavedMsg(null);
-    if (isLikelyStaticApkShell() || needsServerConfig) {
-      setShowServerConfig(true);
-    }
-  }, [authModalMode, authModalOpen, serverUrl, needsServerConfig]);
+  }, [authModalMode, authModalOpen, serverUrl]);
 
   if (!authModalOpen) return null;
 
@@ -125,7 +119,7 @@ export const AuthModal: React.FC = () => {
               {mode === 'signup' ? 'Create LifeSync Account' : 'Sign In to LifeSync'}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Works directly on desktop and installed phone apps
+              Works offline on your phone or synced with a live server
             </p>
           </div>
           <button
@@ -297,7 +291,7 @@ export const AuthModal: React.FC = () => {
               className="inline-flex items-center gap-1.5 py-1.5 font-medium text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400"
             >
               <Server className="w-3.5 h-3.5" />
-              <span>Configure Server URL</span>
+              <span>Optional: Server Sync URL</span>
             </button>
           </div>
 

@@ -1,0 +1,8 @@
+{
+  "name": "Remix LifeSync",
+  "description": "Personal Attendance \u0026 Intelligent Life Management System with shift-aware scheduling, attendance guardian, smart alarms, and productivity analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

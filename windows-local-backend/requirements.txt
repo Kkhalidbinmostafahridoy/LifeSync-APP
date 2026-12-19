@@ -1,0 +1,14 @@
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+sqlalchemy==2.0.36
+psycopg[binary]==3.2.4
+alembic==1.14.0
+pydantic==2.10.4
+apscheduler==3.10.4
+pandas==2.2.3
+openpyxl==3.1.5
+reportlab==4.2.5
+winotify==1.1.0; platform_system == "Windows"
+python-dotenv==1.0.1
+pytest==8.3.4
+httpx==0.28.1

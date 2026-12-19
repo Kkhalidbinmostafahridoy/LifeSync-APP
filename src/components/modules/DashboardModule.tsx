@@ -4,6 +4,7 @@ import {
   ArrowRight,
   CheckCircle2,
   Coffee,
+  Download,
   Home,
   Laptop,
   LogIn,
@@ -100,6 +101,40 @@ export const DashboardModule: React.FC = () => {
     impact: ShiftActivationImpact;
   } | null>(null);
 
+  interface DashboardGovSnapshot {
+    todayEffective: {
+      source: 'temporary' | 'monthly' | 'legacy_assignment' | 'default';
+      effectiveShift: { id: string; name: string; startTime: string; endTime: string; isOvernight: boolean };
+      regularMonthlyShift: { id: string; name: string } | null;
+      activeTempChange: {
+        startDate: string;
+        endDate: string;
+        reason: string;
+        remainingDays: number;
+      } | null;
+      remainingTempDays: number;
+    };
+    shiftLifecycle: {
+      shiftStatus: string;
+      shiftStatusLabel: string;
+      nextShiftWindow: { date: string; shift: { name: string; startTime: string } } | null;
+      countdownToNextFormatted: string;
+    };
+    attendanceSummary: {
+      todayStatus: string;
+      isOnDuty: boolean;
+      dailyWorkingMinutes: number;
+      monthlyWorkingMinutes: number;
+      monthlyRecordsCount: number;
+    };
+    latestReports: {
+      pdf: { id: string; reportType: string; generatedAt: string; fileName: string } | null;
+      xlsx: { id: string; reportType: string; generatedAt: string; fileName: string } | null;
+      totalStored: number;
+    };
+  }
+  const [govSnap, setGovSnap] = useState<DashboardGovSnapshot | null>(null);
+
   // Authoritative live Shift Detection, Check-In Gate & Automatic Time Management state
   const shiftState = useMemo(
     () => evaluateShiftAndTimeManagement(store, now, selectedShiftId),
@@ -112,6 +147,21 @@ export const DashboardModule: React.FC = () => {
         .slice(0, 7),
     [store.attendanceRecords],
   );
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/shift-governance/overview')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && data) setGovSnap(data as DashboardGovSnapshot);
+      })
+      .catch(() => {
+        // keep last snapshot
+      });
+    return () => {
+      active = false;
+    };
+  }, [store.attendanceRecords.length, store.lastUpdatedIso, selectedShiftId]);
 
   // Check active overnight shift from yesterday if today has no record yet
   const openOvernightRecord = store.attendanceRecords.find(
@@ -776,6 +826,188 @@ export const DashboardModule: React.FC = () => {
               className="h-full bg-blue-600 transition-all duration-300"
               style={{ width: `${progressPct}%` }}
             />
+          </div>
+        </div>
+      </section>
+
+      {/* Shift Governance, Working Hours & Latest Report Status Panel */}
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+              Shift Governance &amp; Report Status
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Priority: Active Temporary Shift Change → Regular Monthly Assignment (1st–5th lock) → Roster Default
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setActiveModule('shifts')}
+              className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              Manage Shifts
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveModule('reports')}
+              className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              Reports Hub
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 text-xs pt-2 border-t border-slate-100 dark:border-slate-800">
+          <div className="p-3 rounded-lg bg-slate-50/70 dark:bg-slate-950/60 border border-slate-200/70 dark:border-slate-800">
+            <p className="text-slate-500 dark:text-slate-400">Current Effective Shift</p>
+            <p className="font-semibold text-sm text-slate-900 dark:text-white mt-0.5">
+              {govSnap?.todayEffective.effectiveShift.name ?? activeShift.name}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-0.5 uppercase font-mono">
+              Source: {govSnap?.todayEffective.source ?? 'roster'}
+            </p>
+          </div>
+
+          <div className="p-3 rounded-lg bg-slate-50/70 dark:bg-slate-950/60 border border-slate-200/70 dark:border-slate-800">
+            <p className="text-slate-500 dark:text-slate-400">Regular Monthly Shift</p>
+            <p className="font-semibold text-sm text-slate-900 dark:text-white mt-0.5">
+              {govSnap?.todayEffective.regularMonthlyShift?.name ?? 'Roster / Default'}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              {govSnap?.todayEffective.regularMonthlyShift ? 'Locked after day 5' : 'Set on days 1–5'}
+            </p>
+          </div>
+
+          <div className="p-3 rounded-lg bg-slate-50/70 dark:bg-slate-950/60 border border-slate-200/70 dark:border-slate-800">
+            <p className="text-slate-500 dark:text-slate-400">Temporary Shift Status</p>
+            <p
+              className={`font-semibold text-sm mt-0.5 ${
+                govSnap?.todayEffective.activeTempChange
+                  ? 'text-amber-700 dark:text-amber-400'
+                  : 'text-slate-900 dark:text-white'
+              }`}
+            >
+              {govSnap?.todayEffective.activeTempChange ? 'ACTIVE' : 'None Active'}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              {govSnap?.todayEffective.activeTempChange
+                ? `${govSnap.todayEffective.remainingTempDays} day(s) remaining`
+                : 'Regular schedule active'}
+            </p>
+          </div>
+
+          <div className="p-3 rounded-lg bg-slate-50/70 dark:bg-slate-950/60 border border-slate-200/70 dark:border-slate-800">
+            <p className="text-slate-500 dark:text-slate-400">Temp Shift Dates</p>
+            <p className="font-mono font-semibold text-xs text-slate-900 dark:text-white mt-1 tabular-nums">
+              {govSnap?.todayEffective.activeTempChange
+                ? `${govSnap.todayEffective.activeTempChange.startDate} → ${govSnap.todayEffective.activeTempChange.endDate}`
+                : '—'}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-0.5 truncate">
+              {govSnap?.todayEffective.activeTempChange?.reason ?? 'No active override'}
+            </p>
+          </div>
+
+          <div className="p-3 rounded-lg bg-slate-50/70 dark:bg-slate-950/60 border border-slate-200/70 dark:border-slate-800">
+            <p className="text-slate-500 dark:text-slate-400">Next Shift Info</p>
+            <p className="font-semibold text-sm text-slate-900 dark:text-white mt-0.5">
+              {govSnap?.shiftLifecycle.nextShiftWindow?.shift.name ??
+                shiftState.nextShiftWindow?.shift.name ??
+                '—'}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-0.5 font-mono tabular-nums">
+              {govSnap?.shiftLifecycle.nextShiftWindow
+                ? `${govSnap.shiftLifecycle.nextShiftWindow.date} · ${formatHHMM12h(govSnap.shiftLifecycle.nextShiftWindow.shift.startTime)}`
+                : shiftState.nextShiftWindow
+                  ? `${shiftState.nextShiftWindow.date} · ${formatHHMM12h(shiftState.nextShiftWindow.shift.startTime)}`
+                  : 'None scheduled'}
+            </p>
+          </div>
+
+          <div className="p-3 rounded-lg bg-slate-50/70 dark:bg-slate-950/60 border border-slate-200/70 dark:border-slate-800">
+            <p className="text-slate-500 dark:text-slate-400">Attendance Status</p>
+            <p className="font-semibold text-sm uppercase text-slate-900 dark:text-white mt-0.5">
+              {activeRecord?.status ?? govSnap?.attendanceSummary.todayStatus ?? 'Pending'}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              {shiftState.isOnDuty ? 'Currently checked in' : shiftState.shiftStatusLabel}
+            </p>
+          </div>
+
+          <div className="p-3 rounded-lg bg-slate-50/70 dark:bg-slate-950/60 border border-slate-200/70 dark:border-slate-800">
+            <p className="text-slate-500 dark:text-slate-400">Daily Working Hours</p>
+            <p className="font-mono font-bold text-base text-slate-900 dark:text-white mt-0.5 tabular-nums">
+              {formatDuration(
+                isCheckedIn
+                  ? liveNetMinutes
+                  : (govSnap?.attendanceSummary.dailyWorkingMinutes ?? 0),
+              )}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-0.5">Target: {formatDuration(activeShift.expectedNetMinutes)}</p>
+          </div>
+
+          <div className="p-3 rounded-lg bg-slate-50/70 dark:bg-slate-950/60 border border-slate-200/70 dark:border-slate-800">
+            <p className="text-slate-500 dark:text-slate-400">Monthly Working Hours</p>
+            <p className="font-mono font-bold text-base text-slate-900 dark:text-white mt-0.5 tabular-nums">
+              {formatDuration(
+                govSnap?.attendanceSummary.monthlyWorkingMinutes ?? monthlySummary.totalActualMinutes,
+              )}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+              {govSnap?.attendanceSummary.monthlyRecordsCount ?? monthlySummary.totalPresentDays} record(s) this month
+            </p>
+          </div>
+
+          <div className="p-3 rounded-lg bg-slate-50/70 dark:bg-slate-950/60 border border-slate-200/70 dark:border-slate-800">
+            <p className="text-slate-500 dark:text-slate-400">Latest PDF Report</p>
+            {govSnap?.latestReports.pdf ? (
+              <>
+                <p className="font-semibold text-xs text-blue-700 dark:text-blue-400 mt-0.5 uppercase">
+                  {govSnap.latestReports.pdf.reportType}
+                </p>
+                <div className="flex items-center justify-between gap-2 mt-1">
+                  <span className="text-[11px] text-slate-500 font-mono truncate">
+                    {formatIsoToDhaka12h(govSnap.latestReports.pdf.generatedAt)}
+                  </span>
+                  <a
+                    href={`/api/reports/download/${encodeURIComponent(govSnap.latestReports.pdf.id)}`}
+                    className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-blue-700 dark:text-blue-300 hover:underline shrink-0"
+                  >
+                    <Download className="w-3 h-3" />
+                    <span>PDF</span>
+                  </a>
+                </div>
+              </>
+            ) : (
+              <p className="text-xs text-slate-500 mt-1">Generating soon</p>
+            )}
+          </div>
+
+          <div className="p-3 rounded-lg bg-slate-50/70 dark:bg-slate-950/60 border border-slate-200/70 dark:border-slate-800">
+            <p className="text-slate-500 dark:text-slate-400">Latest Excel Report</p>
+            {govSnap?.latestReports.xlsx ? (
+              <>
+                <p className="font-semibold text-xs text-emerald-700 dark:text-emerald-400 mt-0.5 uppercase">
+                  {govSnap.latestReports.xlsx.reportType}
+                </p>
+                <div className="flex items-center justify-between gap-2 mt-1">
+                  <span className="text-[11px] text-slate-500 font-mono truncate">
+                    {formatIsoToDhaka12h(govSnap.latestReports.xlsx.generatedAt)}
+                  </span>
+                  <a
+                    href={`/api/reports/download/${encodeURIComponent(govSnap.latestReports.xlsx.id)}`}
+                    className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 hover:underline shrink-0"
+                  >
+                    <Download className="w-3 h-3" />
+                    <span>XLSX</span>
+                  </a>
+                </div>
+              </>
+            ) : (
+              <p className="text-xs text-slate-500 mt-1">Generating soon</p>
+            )}
           </div>
         </div>
       </section>

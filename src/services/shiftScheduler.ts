@@ -18,6 +18,17 @@ import {
   isDateHolidayOrWeekend,
   resolveShiftForDate,
 } from './attendanceEngine.ts';
+import {
+  resolveEffectiveShift,
+  type MonthlyShiftAssignment,
+  type TemporaryShiftChange,
+} from './shiftGovernance.ts';
+
+export interface ShiftGovernanceContext {
+  employeeId?: string;
+  monthlyAssignments?: MonthlyShiftAssignment[];
+  temporaryChanges?: TemporaryShiftChange[];
+}
 
 export type ShiftLifecycleStatus =
   | 'before_shift'
@@ -60,6 +71,10 @@ export interface LiveShiftAndTimeState {
   nextShiftWindow: ShiftWindowInfo | null;
   secondsUntilNextShift: number;
   countdownToNextFormatted: string;
+  effectiveSource: 'temporary' | 'monthly' | 'legacy_assignment' | 'default';
+  regularMonthlyShift: Shift | null;
+  activeTempChange: TemporaryShiftChange | null;
+  remainingTempDays: number;
   timeManagement: {
     mode: TimeManagementMode;
     isActive: boolean;
@@ -98,7 +113,15 @@ function getEffectiveShiftForDate(
   weekendSettings: WeekendSettings,
   leaveRecords: LeaveRecord[],
   specialWorkDays: SpecialWorkDay[],
-): { shift: Shift; isOffDay: boolean } {
+  governance?: ShiftGovernanceContext,
+): {
+  shift: Shift;
+  isOffDay: boolean;
+  source: 'temporary' | 'monthly' | 'legacy_assignment' | 'default';
+  regularMonthlyShift: Shift | null;
+  activeTempChange: TemporaryShiftChange | null;
+  remainingTempDays: number;
+} {
   const dayFlags = isDateHolidayOrWeekend(
     dateStr,
     holidays,
@@ -106,15 +129,49 @@ function getEffectiveShiftForDate(
     leaveRecords,
     specialWorkDays,
   );
+  const resolved =
+    governance &&
+    ((governance.monthlyAssignments?.length ?? 0) > 0 ||
+      (governance.temporaryChanges?.length ?? 0) > 0)
+      ? resolveEffectiveShift({
+          dateStr,
+          employeeId: governance.employeeId ?? 'emp_primary',
+          shifts,
+          monthlyAssignments: governance.monthlyAssignments ?? [],
+          temporaryChanges: governance.temporaryChanges ?? [],
+          dailyAssignments: assignments,
+          defaultShiftId,
+        })
+      : {
+          dateStr,
+          effectiveShift: resolveShiftForDate(dateStr, shifts, assignments, defaultShiftId),
+          source: 'legacy_assignment' as const,
+          regularMonthlyShift: null,
+          activeTempChange: null,
+          remainingTempDays: 0,
+        };
+
   if (dayFlags.specialWorkDay) {
     const specialShift =
-      shifts.find((s) => s.id === dayFlags.specialWorkDay!.shiftId) ??
-      resolveShiftForDate(dateStr, shifts, assignments, defaultShiftId);
-    return { shift: specialShift, isOffDay: false };
+      shifts.find((s) => s.id === dayFlags.specialWorkDay!.shiftId) ?? resolved.effectiveShift;
+    return {
+      shift: specialShift,
+      isOffDay: false,
+      source: resolved.source,
+      regularMonthlyShift: resolved.regularMonthlyShift,
+      activeTempChange: resolved.activeTempChange,
+      remainingTempDays: resolved.remainingTempDays,
+    };
   }
-  const shift = resolveShiftForDate(dateStr, shifts, assignments, defaultShiftId);
   const isOffDay = dayFlags.isHoliday || dayFlags.isWeekend || dayFlags.isLeave;
-  return { shift, isOffDay };
+  return {
+    shift: resolved.effectiveShift,
+    isOffDay,
+    source: resolved.source,
+    regularMonthlyShift: resolved.regularMonthlyShift,
+    activeTempChange: resolved.activeTempChange,
+    remainingTempDays: resolved.remainingTempDays,
+  };
 }
 
 /**
@@ -155,6 +212,7 @@ export function findNextShiftWindow(
   afterDateStr: string,
   afterMs: number,
   maxLookaheadDays = 14,
+  governance?: ShiftGovernanceContext,
 ): ShiftWindowInfo | null {
   for (let offset = 0; offset <= maxLookaheadDays; offset++) {
     const dStr = addDaysToDateStr(afterDateStr, offset);
@@ -167,6 +225,7 @@ export function findNextShiftWindow(
       store.weekendSettings,
       store.leaveRecords,
       store.specialWorkDays,
+      governance,
     );
     if (isOffDay) continue;
     const win = getShiftWindowForDate(dStr, shift);
@@ -191,6 +250,7 @@ export function evaluateShiftAndTimeManagement(
   store: LifeSyncStore,
   nowDate: Date = new Date(),
   overrideShiftId?: string,
+  governance?: ShiftGovernanceContext,
 ): LiveShiftAndTimeState {
   const nowIso = nowDate.toISOString();
   const nowMs = nowDate.getTime();
@@ -205,10 +265,23 @@ export function evaluateShiftAndTimeManagement(
     const shift =
       store.shifts.find((s) => s.id === openRecord.shiftId) ?? store.shifts[0];
     const win = getShiftWindowForDate(openRecord.date, shift);
+    const openEff = getEffectiveShiftForDate(
+      openRecord.date,
+      store.shifts,
+      store.shiftAssignments,
+      store.settings.defaultShiftId,
+      store.holidays,
+      store.weekendSettings,
+      store.leaveRecords,
+      store.specialWorkDays,
+      governance,
+    );
     const nextWin = findNextShiftWindow(
       store,
       openRecord.date,
       new Date(win.scheduledEndIso).getTime() - 1,
+      14,
+      governance,
     );
     const secsToNext = nextWin
       ? Math.max(0, Math.floor((new Date(nextWin.scheduledStartIso).getTime() - nowMs) / 1000))
@@ -238,6 +311,10 @@ export function evaluateShiftAndTimeManagement(
       nextShiftWindow: nextWin,
       secondsUntilNextShift: secsToNext,
       countdownToNextFormatted: formatSecondsCompact(secsToNext),
+      effectiveSource: openEff.source,
+      regularMonthlyShift: openEff.regularMonthlyShift,
+      activeTempChange: openEff.activeTempChange,
+      remainingTempDays: openEff.remainingTempDays,
       timeManagement: {
         mode: 'paused_on_duty',
         isActive: false,
@@ -260,6 +337,7 @@ export function evaluateShiftAndTimeManagement(
     store.weekendSettings,
     store.leaveRecords,
     store.specialWorkDays,
+    governance,
   );
   const yestWin = getShiftWindowForDate(yesterdayStr, yestEff.shift);
   const yestRecord = store.attendanceRecords.find((r) => r.date === yesterdayStr) ?? null;
@@ -275,6 +353,8 @@ export function evaluateShiftAndTimeManagement(
       store,
       todayStr,
       new Date(yestWin.scheduledEndIso).getTime() - 1,
+      14,
+      governance,
     );
     const secsToNext = nextWin
       ? Math.max(0, Math.floor((new Date(nextWin.scheduledStartIso).getTime() - nowMs) / 1000))
@@ -299,6 +379,10 @@ export function evaluateShiftAndTimeManagement(
       nextShiftWindow: nextWin,
       secondsUntilNextShift: secsToNext,
       countdownToNextFormatted: formatSecondsCompact(secsToNext),
+      effectiveSource: yestEff.source,
+      regularMonthlyShift: yestEff.regularMonthlyShift,
+      activeTempChange: yestEff.activeTempChange,
+      remainingTempDays: yestEff.remainingTempDays,
       timeManagement: {
         mode: 'pre_shift',
         isActive: true,
@@ -321,6 +405,7 @@ export function evaluateShiftAndTimeManagement(
     store.weekendSettings,
     store.leaveRecords,
     store.specialWorkDays,
+    governance,
   );
   const currentShift = overrideShiftId
     ? store.shifts.find((s) => s.id === overrideShiftId) ?? todayEff.shift
@@ -337,7 +422,7 @@ export function evaluateShiftAndTimeManagement(
 
   // Case 3A: Already checked in & checked out for today -> Completed -> Post-shift Time Management ACTIVE!
   if (todayRecord && todayRecord.checkInIso && todayRecord.checkOutIso) {
-    const nextWin = findNextShiftWindow(store, addDaysToDateStr(todayStr, 1), nowMs);
+    const nextWin = findNextShiftWindow(store, addDaysToDateStr(todayStr, 1), nowMs, 14, governance);
     const secsToNext = nextWin
       ? Math.max(0, Math.floor((new Date(nextWin.scheduledStartIso).getTime() - nowMs) / 1000))
       : 0;
@@ -366,6 +451,10 @@ export function evaluateShiftAndTimeManagement(
       nextShiftWindow: nextWin,
       secondsUntilNextShift: secsToNext,
       countdownToNextFormatted: formatSecondsCompact(secsToNext),
+      effectiveSource: todayEff.source,
+      regularMonthlyShift: todayEff.regularMonthlyShift,
+      activeTempChange: todayEff.activeTempChange,
+      remainingTempDays: todayEff.remainingTempDays,
       timeManagement: {
         mode: 'post_shift',
         isActive: true,
@@ -380,7 +469,7 @@ export function evaluateShiftAndTimeManagement(
 
   // Case 3B: Off-day / Holiday / Weekend / Leave
   if (todayEff.isOffDay) {
-    const nextWin = findNextShiftWindow(store, addDaysToDateStr(todayStr, 1), nowMs);
+    const nextWin = findNextShiftWindow(store, addDaysToDateStr(todayStr, 1), nowMs, 14, governance);
     const secsToNext = nextWin
       ? Math.max(0, Math.floor((new Date(nextWin.scheduledStartIso).getTime() - nowMs) / 1000))
       : 0;
@@ -411,6 +500,10 @@ export function evaluateShiftAndTimeManagement(
       nextShiftWindow: nextWin,
       secondsUntilNextShift: secsToNext,
       countdownToNextFormatted: formatSecondsCompact(secsToNext),
+      effectiveSource: todayEff.source,
+      regularMonthlyShift: todayEff.regularMonthlyShift,
+      activeTempChange: todayEff.activeTempChange,
+      remainingTempDays: todayEff.remainingTempDays,
       timeManagement: {
         mode: 'off_day',
         isActive: true,
@@ -456,6 +549,10 @@ export function evaluateShiftAndTimeManagement(
       },
       secondsUntilNextShift: secsToStart,
       countdownToNextFormatted: formatSecondsCompact(secsToStart),
+      effectiveSource: todayEff.source,
+      regularMonthlyShift: todayEff.regularMonthlyShift,
+      activeTempChange: todayEff.activeTempChange,
+      remainingTempDays: todayEff.remainingTempDays,
       timeManagement: {
         mode: sinceIso ? 'post_shift' : 'pre_shift',
         isActive: true,
@@ -470,7 +567,7 @@ export function evaluateShiftAndTimeManagement(
 
   // Case 3D: Inside shift window — Check-In ENABLED!
   if (nowMs >= startMs && nowMs < endMs) {
-    const nextWin = findNextShiftWindow(store, addDaysToDateStr(todayStr, 1), endMs - 1);
+    const nextWin = findNextShiftWindow(store, addDaysToDateStr(todayStr, 1), endMs - 1, 14, governance);
     const secsToNext = nextWin
       ? Math.max(0, Math.floor((new Date(nextWin.scheduledStartIso).getTime() - nowMs) / 1000))
       : 0;
@@ -499,6 +596,10 @@ export function evaluateShiftAndTimeManagement(
       nextShiftWindow: nextWin,
       secondsUntilNextShift: secsToNext,
       countdownToNextFormatted: formatSecondsCompact(secsToNext),
+      effectiveSource: todayEff.source,
+      regularMonthlyShift: todayEff.regularMonthlyShift,
+      activeTempChange: todayEff.activeTempChange,
+      remainingTempDays: todayEff.remainingTempDays,
       timeManagement: {
         mode: 'pre_shift',
         isActive: true,
@@ -512,7 +613,7 @@ export function evaluateShiftAndTimeManagement(
   }
 
   // Case 3E: Shift window already ended without check-in -> show next shift countdown
-  const nextWin = findNextShiftWindow(store, addDaysToDateStr(todayStr, 1), nowMs);
+  const nextWin = findNextShiftWindow(store, addDaysToDateStr(todayStr, 1), nowMs, 14, governance);
   const secsToNext = nextWin
     ? Math.max(0, Math.floor((new Date(nextWin.scheduledStartIso).getTime() - nowMs) / 1000))
     : 0;
@@ -543,6 +644,10 @@ export function evaluateShiftAndTimeManagement(
     nextShiftWindow: nextWin,
     secondsUntilNextShift: secsToNext,
     countdownToNextFormatted: formatSecondsCompact(secsToNext),
+    effectiveSource: todayEff.source,
+    regularMonthlyShift: todayEff.regularMonthlyShift,
+    activeTempChange: todayEff.activeTempChange,
+    remainingTempDays: todayEff.remainingTempDays,
     timeManagement: {
       mode: 'post_shift',
       isActive: true,

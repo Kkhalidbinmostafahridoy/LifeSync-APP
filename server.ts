@@ -5,6 +5,8 @@ import fs from 'fs';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { RelationalStore } from './src/db/sqliteStore.ts';
+import { getPostgresConfigStatus } from './src/db/postgresClient.ts';
+import { checkPostgresHealth } from './src/db/postgresRepository.ts';
 import {
   calculateAttendanceMetrics,
   isDateHolidayOrWeekend,
@@ -28,7 +30,21 @@ import {
 } from './src/services/notificationEngine.ts';
 import {
   evaluateShiftAndTimeManagement,
+  findOverlappingShiftWindow,
 } from './src/services/shiftScheduler.ts';
+import {
+  computeRemainingTempDays,
+  evaluateMonthlyAssignmentWindow,
+  findOverlappingTemporaryChange,
+  resolveEffectiveShift,
+} from './src/services/shiftGovernance.ts';
+import {
+  generateReportPair,
+  getReportsDir,
+  refreshCoreReports,
+  REPORT_TYPES,
+  type ReportType,
+} from './src/services/serverReportService.ts';
 import { createBaseStore, createDefaultRoutineTemplates, createDemoSeededStore } from './src/services/seedData.ts';
 import type {
   AttendanceCorrection,
@@ -51,6 +67,73 @@ const PORT = 3000;
 const FASTAPI_UPSTREAM = process.env.LIFESYNC_FASTAPI_URL || ''; // e.g. http://127.0.0.1:8000 on Windows PostgreSQL mode
 
 const relationalStore = new RelationalStore();
+
+function getGovernanceCtx(employeeId = 'emp_primary') {
+  return {
+    employeeId,
+    monthlyAssignments: relationalStore.listMonthlyShiftAssignments(employeeId),
+    temporaryChanges: relationalStore.listTemporaryShiftChanges(employeeId),
+  };
+}
+
+function getSafeActor(req: express.Request, fallback = 'Admin'): string {
+  const token = extractBearerToken(req);
+  if (token) {
+    const user = relationalStore.getSessionUser(hashSessionToken(token), new Date().toISOString());
+    if (user?.name) return user.name;
+  }
+  const raw = typeof req.body?.actor === 'string' ? req.body.actor.trim() : '';
+  if (raw && raw.length <= 80) return raw;
+  return fallback;
+}
+
+class DailyGovernanceWorker {
+  private timer: NodeJS.Timeout | null = null;
+  private lastBackupDate: string | null = null;
+  private lastReportDate: string | null = null;
+
+  start() {
+    if (this.timer) return;
+    // Run shortly after startup, then every 30 minutes to handle day rollovers
+    setTimeout(() => this.tick('startup_auto'), 4000);
+    this.timer = setInterval(() => this.tick('scheduled_daily'), 30 * 60 * 1000);
+  }
+
+  stop() {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  tick(trigger: string) {
+    try {
+      const todayKey = getDhakaDateStr();
+      if (this.lastBackupDate !== todayKey) {
+        const backup = relationalStore.createSafeSqliteBackup('daily_auto');
+        this.lastBackupDate = todayKey;
+        console.log(`[DailyBackup] Verified daily SQLite backup: ${backup.fileName} (${backup.sizeBytes} bytes)`);
+      }
+      if (this.lastReportDate !== todayKey) {
+        const existing = relationalStore.listGeneratedReports(20);
+        const hasTodayDaily = existing.some((r) => r.reportType === 'daily' && r.periodKey === todayKey);
+        const monthKey = todayKey.slice(0, 7);
+        const hasThisMonth = existing.some((r) => r.reportType === 'monthly' && r.periodKey === monthKey);
+        const toGen: ReportType[] = [];
+        if (!hasTodayDaily) toGen.push('daily');
+        if (!hasThisMonth) toGen.push('monthly');
+        if (toGen.length > 0) {
+          refreshCoreReports(relationalStore, trigger, toGen);
+        }
+        this.lastReportDate = todayKey;
+      }
+    } catch (err) {
+      console.error('[DailyGovernanceWorker] Error:', err instanceof Error ? err.message : err);
+    }
+  }
+}
+
+const dailyGovernanceWorker = new DailyGovernanceWorker();
 
 function appendLog(
   store: LifeSyncStore,
@@ -217,6 +300,7 @@ const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 days
 
 async function startServer() {
   notificationWorker.start();
+  dailyGovernanceWorker.start();
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '8mb' }));
@@ -381,12 +465,34 @@ async function startServer() {
   });
 
   app.get('/api/health', (_req, res) => {
+    const pgStatus = getPostgresConfigStatus();
     res.json({
       status: 'ok',
       engine: FASTAPI_UPSTREAM ? 'fastapi-proxy' : 'relational-sqlite-acid',
+      postgresConfigured: pgStatus.configured,
+      postgresDatabase: pgStatus.database,
       timezone: 'Asia/Dhaka',
       authEnabled: true,
       timestamp: new Date().toISOString(),
+    });
+  });
+
+  app.get('/api/postgres/status', async (_req, res) => {
+    const config = getPostgresConfigStatus();
+    if (!config.configured) {
+      res.status(503).json({
+        connected: false,
+        configured: false,
+        database: config.database,
+        message:
+          'PostgreSQL environment variables (PGHOST, PGPORT, PGDATABASE, PGUSER, PGPASSWORD) are not set on this server.',
+      });
+      return;
+    }
+    const health = await checkPostgresHealth();
+    res.status(health.connected ? 200 : 503).json({
+      configured: true,
+      ...health,
     });
   });
 
@@ -398,7 +504,7 @@ async function startServer() {
   // Live server-authoritative Shift Detection, Check-In Gate & Automatic Time Management status
   app.get('/api/shift-status', (_req, res) => {
     const store = relationalStore.readStore();
-    const state = evaluateShiftAndTimeManagement(store, new Date());
+    const state = evaluateShiftAndTimeManagement(store, new Date(), undefined, getGovernanceCtx());
     const activeTm = relationalStore.getActiveTimeManagementSession();
     res.json({
       ...state,
@@ -411,7 +517,7 @@ async function startServer() {
   app.get('/api/time-management', (req, res) => {
     const limit = Number(req.query.limit) || 30;
     const store = relationalStore.readStore();
-    const state = evaluateShiftAndTimeManagement(store, new Date());
+    const state = evaluateShiftAndTimeManagement(store, new Date(), undefined, getGovernanceCtx());
     const active = relationalStore.getActiveTimeManagementSession();
     const history = relationalStore.listTimeManagementSessions(limit);
     res.json({
@@ -488,8 +594,9 @@ async function startServer() {
       return;
     }
 
-    // 2. Authoritative server-side shift detection & start-time gate
-    const shiftState = evaluateShiftAndTimeManagement(store, now, requestedShiftId);
+    // 2. Authoritative server-side shift detection & start-time gate (Temporary -> Monthly -> Legacy)
+    const govCtx = getGovernanceCtx();
+    const shiftState = evaluateShiftAndTimeManagement(store, now, requestedShiftId, govCtx);
     const dateStr =
       typeof req.body?.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.date)
         ? req.body.date
@@ -618,8 +725,9 @@ async function startServer() {
     );
 
     relationalStore.writeStore(store);
+    refreshCoreReports(relationalStore, 'auto_checkin', ['daily', 'monthly']);
     const updatedStore = relationalStore.readStore();
-    const updatedShiftState = evaluateShiftAndTimeManagement(updatedStore, now);
+    const updatedShiftState = evaluateShiftAndTimeManagement(updatedStore, now, undefined, govCtx);
     res.json({
       record,
       shiftState: updatedShiftState,
@@ -719,7 +827,8 @@ async function startServer() {
     store.commuteRecords.unshift(commute);
 
     // Compute next shift immediately so Time Management links to it (Rule 5 & Rule 6)
-    const postState = evaluateShiftAndTimeManagement(store, now);
+    const govCtx = getGovernanceCtx();
+    const postState = evaluateShiftAndTimeManagement(store, now, undefined, govCtx);
     const nextShiftName = postState.nextShiftWindow?.shift.name ?? null;
     const nextShiftStartIso = postState.nextShiftWindow?.scheduledStartIso ?? null;
 
@@ -745,11 +854,12 @@ async function startServer() {
     );
 
     relationalStore.writeStore(store);
+    refreshCoreReports(relationalStore, 'auto_checkout', ['daily', 'monthly']);
     const updatedStore = relationalStore.readStore();
     res.json({
       record: updated,
       commute,
-      shiftState: evaluateShiftAndTimeManagement(updatedStore, now),
+      shiftState: evaluateShiftAndTimeManagement(updatedStore, now, undefined, govCtx),
       timeManagement: reactivatedTm,
       store: updatedStore,
     });
@@ -1509,6 +1619,24 @@ async function startServer() {
       cursor = addDaysToDateStr(cursor, 1);
     }
 
+    const datesSet = new Set(dates);
+    const otherAssignments = store.shiftAssignments.filter((a) => !datesSet.has(a.date));
+    for (const d of dates) {
+      const overlap = findOverlappingShiftWindow(
+        d,
+        targetShift,
+        store.shifts,
+        otherAssignments,
+        store.settings.defaultShiftId,
+      );
+      if (overlap) {
+        res.status(409).json({
+          error: `Shift overlap blocked: ${targetShift.name} on ${d} overlaps with ${overlap.conflictShiftName} on ${overlap.conflictDate}.`,
+        });
+        return;
+      }
+    }
+
     const includesToday = dates.includes(today);
     const impact = includesToday
       ? checkShiftActivationImpact({
@@ -1828,7 +1956,471 @@ async function startServer() {
     });
   });
 
-  // Backups
+  // --- Shift Governance: Monthly Assignments (1st-5th Lock), Temporary Shift Changes & Audit Trail ---
+  app.get('/api/shift-governance/overview', (req, res) => {
+    const store = relationalStore.readStore();
+    const now = new Date();
+    const todayStr = getDhakaDateStr(now);
+    const monthKey = todayStr.slice(0, 7);
+    const employeeId =
+      typeof req.query.employeeId === 'string' && req.query.employeeId.trim()
+        ? req.query.employeeId.trim()
+        : 'emp_primary';
+
+    const departments = relationalStore.listDepartments();
+    const employees = relationalStore.listEmployees();
+    const monthlyAssignments = relationalStore.listMonthlyShiftAssignments();
+    const temporaryChanges = relationalStore.listTemporaryShiftChanges();
+    const auditLogs = relationalStore.listShiftAuditLogs(60);
+    const currentMonthWindow = evaluateMonthlyAssignmentWindow(monthKey, now);
+
+    const govCtx = {
+      employeeId,
+      monthlyAssignments: monthlyAssignments.filter((m) => m.employeeId === employeeId),
+      temporaryChanges: temporaryChanges.filter((t) => t.employeeId === employeeId),
+    };
+
+    const todayEffective = resolveEffectiveShift({
+      dateStr: todayStr,
+      employeeId,
+      shifts: store.shifts,
+      monthlyAssignments: govCtx.monthlyAssignments,
+      temporaryChanges: govCtx.temporaryChanges,
+      dailyAssignments: store.shiftAssignments,
+      defaultShiftId: store.settings.defaultShiftId,
+    });
+
+    const liveState = evaluateShiftAndTimeManagement(store, now, undefined, govCtx);
+    const activeTemp = todayEffective.activeTempChange
+      ? {
+          ...todayEffective.activeTempChange,
+          remainingDays: computeRemainingTempDays(todayEffective.activeTempChange, todayStr),
+        }
+      : null;
+
+    // Daily & monthly worked minutes summary
+    const todayRecord = store.attendanceRecords.find((r) => r.date === todayStr) ?? null;
+    const monthRecords = store.attendanceRecords.filter((r) => r.date.startsWith(monthKey));
+    const dailyWorkingMinutes = todayRecord?.netWorkingMinutes ?? 0;
+    const monthlyWorkingMinutes = monthRecords.reduce((s, r) => s + (r.netWorkingMinutes || 0), 0);
+
+    const reports = relationalStore.listGeneratedReports(40);
+    const latestPdf = reports.find((r) => r.format === 'pdf') ?? null;
+    const latestExcel = reports.find((r) => r.format === 'xlsx') ?? null;
+    const sqliteBackups = relationalStore.listSqliteBackups();
+
+    res.json({
+      timezone: 'Asia/Dhaka',
+      todayStr,
+      monthKey,
+      employeeId,
+      departments,
+      employees,
+      monthlyAssignments,
+      temporaryChanges: temporaryChanges.map((t) => ({
+        ...t,
+        remainingDays: computeRemainingTempDays(t, todayStr),
+      })),
+      auditLogs,
+      currentMonthWindow,
+      todayEffective: {
+        ...todayEffective,
+        activeTempChange: activeTemp,
+      },
+      shiftLifecycle: {
+        shiftStatus: liveState.shiftStatus,
+        shiftStatusLabel: liveState.shiftStatusLabel,
+        nextShiftWindow: liveState.nextShiftWindow,
+        countdownToNextFormatted: liveState.countdownToNextFormatted,
+      },
+      attendanceSummary: {
+        todayStatus: todayRecord?.status ?? 'not_checked_in',
+        isOnDuty: liveState.isOnDuty,
+        dailyWorkingMinutes,
+        monthlyWorkingMinutes,
+        monthlyRecordsCount: monthRecords.length,
+      },
+      latestReports: {
+        pdf: latestPdf,
+        xlsx: latestExcel,
+        totalStored: reports.length,
+      },
+      backups: sqliteBackups.slice(0, 15),
+    });
+  });
+
+  app.get('/api/shift-governance/effective', (req, res) => {
+    const store = relationalStore.readStore();
+    const dateStr =
+      typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
+        ? req.query.date
+        : getDhakaDateStr();
+    const employeeId =
+      typeof req.query.employeeId === 'string' && req.query.employeeId.trim()
+        ? req.query.employeeId.trim()
+        : 'emp_primary';
+    const govCtx = getGovernanceCtx(employeeId);
+    const resolution = resolveEffectiveShift({
+      dateStr,
+      employeeId,
+      shifts: store.shifts,
+      monthlyAssignments: govCtx.monthlyAssignments,
+      temporaryChanges: govCtx.temporaryChanges,
+      dailyAssignments: store.shiftAssignments,
+      defaultShiftId: store.settings.defaultShiftId,
+    });
+    res.json({ resolution });
+  });
+
+  app.post('/api/shift-governance/monthly', (req, res) => {
+    const store = relationalStore.readStore();
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const employeeId = typeof req.body?.employeeId === 'string' && req.body.employeeId.trim()
+      ? req.body.employeeId.trim()
+      : 'emp_primary';
+    const monthKey = typeof req.body?.monthKey === 'string' ? req.body.monthKey.trim() : '';
+    const shiftId = typeof req.body?.shiftId === 'string' ? req.body.shiftId.trim() : '';
+    const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 400) : '';
+    const actor = getSafeActor(req, 'Admin');
+
+    if (!/^\d{4}-\d{2}$/.test(monthKey)) {
+      res.status(400).json({ error: 'Valid monthKey (YYYY-MM) is required.' });
+      return;
+    }
+    const employee = relationalStore.listEmployees().find((e) => e.id === employeeId);
+    if (!employee) {
+      res.status(404).json({ error: `Employee "${employeeId}" not found.` });
+      return;
+    }
+    const shift = store.shifts.find((s) => s.id === shiftId);
+    if (!shift) {
+      res.status(404).json({ error: `Shift "${shiftId}" not found.` });
+      return;
+    }
+
+    // Strict 1st–5th day rule enforcement (Asia/Dhaka)
+    const windowCheck = evaluateMonthlyAssignmentWindow(monthKey, now);
+    if (!windowCheck.isOpen) {
+      relationalStore.appendShiftAuditLog({
+        id: `saud_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        changeType: 'MONTHLY_LOCKED_BLOCKED',
+        employeeId,
+        monthKey,
+        startDate: null,
+        endDate: null,
+        originalShiftId: null,
+        newShiftId: shiftId,
+        actor,
+        reason: windowCheck.reason,
+        createdAt: nowIso,
+      });
+      res.status(403).json({
+        error: windowCheck.reason,
+        window: windowCheck,
+      });
+      return;
+    }
+
+    const result = relationalStore.upsertMonthlyShiftAssignment({
+      id: `msa_${employeeId}_${monthKey}`,
+      employeeId,
+      monthKey,
+      shiftId,
+      actor,
+      notes,
+      nowIso,
+    });
+
+    relationalStore.appendShiftAuditLog({
+      id: `saud_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      changeType: result.isUpdate ? 'MONTHLY_UPDATED' : 'MONTHLY_ASSIGNED',
+      employeeId,
+      monthKey,
+      startDate: null,
+      endDate: null,
+      originalShiftId: result.previousShiftId,
+      newShiftId: shiftId,
+      actor,
+      reason: notes || `Monthly shift ${result.isUpdate ? 'updated' : 'assigned'} during 1st–5th window`,
+      createdAt: nowIso,
+    });
+
+    appendLog(
+      store,
+      result.isUpdate ? 'MONTHLY_SHIFT_UPDATED' : 'MONTHLY_SHIFT_ASSIGNED',
+      'shifts',
+      `${actor} ${result.isUpdate ? 'updated' : 'assigned'} ${employee.fullName}'s regular shift for ${monthKey} to ${shift.name}.`,
+      result.record.id,
+    );
+    relationalStore.writeStore(store, false);
+    refreshCoreReports(relationalStore, 'auto_monthly_shift', ['monthly']);
+
+    res.status(result.isUpdate ? 200 : 201).json({
+      assignment: result.record,
+      isUpdate: result.isUpdate,
+      window: windowCheck,
+    });
+  });
+
+  app.post('/api/shift-governance/temporary', (req, res) => {
+    const store = relationalStore.readStore();
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const employeeId = typeof req.body?.employeeId === 'string' && req.body.employeeId.trim()
+      ? req.body.employeeId.trim()
+      : 'emp_primary';
+    const temporaryShiftId =
+      typeof req.body?.temporaryShiftId === 'string' ? req.body.temporaryShiftId.trim() : '';
+    const startDate = typeof req.body?.startDate === 'string' ? req.body.startDate.trim() : '';
+    const endDate = typeof req.body?.endDate === 'string' ? req.body.endDate.trim() : '';
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 400) : '';
+    const approvedBy =
+      typeof req.body?.approvedBy === 'string' && req.body.approvedBy.trim()
+        ? req.body.approvedBy.trim().slice(0, 80)
+        : getSafeActor(req, 'Admin');
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+      res.status(400).json({ error: 'Valid startDate and endDate (YYYY-MM-DD) are required.' });
+      return;
+    }
+    if (endDate < startDate) {
+      res.status(400).json({ error: 'End date cannot be earlier than start date.' });
+      return;
+    }
+    if (reason.length < 3) {
+      res.status(400).json({ error: 'Please provide a reason (at least 3 characters).' });
+      return;
+    }
+
+    const employee = relationalStore.listEmployees().find((e) => e.id === employeeId);
+    if (!employee) {
+      res.status(404).json({ error: `Employee "${employeeId}" not found.` });
+      return;
+    }
+    const tempShift = store.shifts.find((s) => s.id === temporaryShiftId);
+    if (!tempShift) {
+      res.status(404).json({ error: `Shift "${temporaryShiftId}" not found.` });
+      return;
+    }
+
+    // Block overlapping active temporary shift assignments
+    const existingChanges = relationalStore.listTemporaryShiftChanges(employeeId);
+    const overlap = findOverlappingTemporaryChange({
+      employeeId,
+      startDate,
+      endDate,
+      existingChanges,
+    });
+    if (overlap) {
+      res.status(409).json({
+        error: `Overlaps existing active temporary shift (${overlap.startDate} to ${overlap.endDate}). Cancel it first or choose non-overlapping dates.`,
+        conflict: overlap,
+      });
+      return;
+    }
+
+    // Resolve original regular shift WITHOUT modifying monthly_shift_assignments
+    const monthlyAssignments = relationalStore.listMonthlyShiftAssignments(employeeId);
+    const baseResolved = resolveEffectiveShift({
+      dateStr: startDate,
+      employeeId,
+      shifts: store.shifts,
+      monthlyAssignments,
+      temporaryChanges: [],
+      dailyAssignments: store.shiftAssignments,
+      defaultShiftId: store.settings.defaultShiftId,
+    });
+    const originalShiftId = baseResolved.regularMonthlyShift?.id ?? baseResolved.effectiveShift.id;
+
+    const record = relationalStore.createTemporaryShiftChange({
+      id: `tsc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      employeeId,
+      originalShiftId,
+      temporaryShiftId,
+      startDate,
+      endDate,
+      reason,
+      approvedBy,
+      status: 'active',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+
+    relationalStore.appendShiftAuditLog({
+      id: `saud_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      changeType: 'TEMP_CREATED',
+      employeeId,
+      monthKey: startDate.slice(0, 7),
+      startDate,
+      endDate,
+      originalShiftId,
+      newShiftId: temporaryShiftId,
+      actor: approvedBy,
+      reason,
+      createdAt: nowIso,
+    });
+
+    appendLog(
+      store,
+      'TEMP_SHIFT_CREATED',
+      'shifts',
+      `${approvedBy} assigned temporary ${tempShift.name} to ${employee.fullName} from ${startDate} to ${endDate}. Original shift preserved (${reason}).`,
+      record.id,
+    );
+    relationalStore.writeStore(store, false);
+    refreshCoreReports(relationalStore, 'auto_temp_shift', ['temporary_shifts', 'monthly']);
+
+    res.status(201).json({
+      temporaryChange: {
+        ...record,
+        remainingDays: computeRemainingTempDays(record, getDhakaDateStr(now)),
+      },
+    });
+  });
+
+  app.post('/api/shift-governance/temporary/:id/cancel', (req, res) => {
+    const store = relationalStore.readStore();
+    const id = req.params.id;
+    const nowIso = new Date().toISOString();
+    const actor = getSafeActor(req, 'Admin');
+    const cancelled = relationalStore.cancelTemporaryShiftChange(id, nowIso);
+    if (!cancelled) {
+      res.status(404).json({ error: 'Temporary shift change not found.' });
+      return;
+    }
+
+    relationalStore.appendShiftAuditLog({
+      id: `saud_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      changeType: 'TEMP_CANCELLED',
+      employeeId: cancelled.employeeId,
+      monthKey: cancelled.startDate.slice(0, 7),
+      startDate: cancelled.startDate,
+      endDate: cancelled.endDate,
+      originalShiftId: cancelled.temporaryShiftId,
+      newShiftId: cancelled.originalShiftId,
+      actor,
+      reason:
+        typeof req.body?.reason === 'string' && req.body.reason.trim()
+          ? req.body.reason.trim().slice(0, 300)
+          : 'Temporary shift cancelled — regular monthly shift restored automatically',
+      createdAt: nowIso,
+    });
+
+    appendLog(
+      store,
+      'TEMP_SHIFT_CANCELLED',
+      'shifts',
+      `${actor} cancelled temporary shift (${cancelled.startDate}–${cancelled.endDate}). Regular monthly shift restored.`,
+      cancelled.id,
+    );
+    relationalStore.writeStore(store, false);
+    refreshCoreReports(relationalStore, 'auto_temp_cancel', ['temporary_shifts', 'monthly']);
+
+    res.json({ cancelled });
+  });
+
+  // --- Automatic PDF & Excel Report Hub ---
+  app.get('/api/reports/generated', (req, res) => {
+    const limit = Math.max(1, Math.min(200, Number(req.query.limit) || 60));
+    const reports = relationalStore.listGeneratedReports(limit);
+    const latestByType: Record<string, { pdf: unknown | null; xlsx: unknown | null }> = {};
+    for (const type of REPORT_TYPES) {
+      latestByType[type] = {
+        pdf: reports.find((r) => r.reportType === type && r.format === 'pdf') ?? null,
+        xlsx: reports.find((r) => r.reportType === type && r.format === 'xlsx') ?? null,
+      };
+    }
+    res.json({
+      reportTypes: REPORT_TYPES,
+      latestByType,
+      reports,
+    });
+  });
+
+  app.post('/api/reports/generate', (req, res) => {
+    const reportTypeRaw = typeof req.body?.reportType === 'string' ? req.body.reportType.trim() : '';
+    const periodKey = typeof req.body?.periodKey === 'string' ? req.body.periodKey.trim() : undefined;
+    const actor = getSafeActor(req, 'Manual');
+
+    if (reportTypeRaw === 'all') {
+      const created = [];
+      for (const t of REPORT_TYPES) {
+        const pair = generateReportPair({
+          reportType: t,
+          periodKey,
+          generatedBy: actor,
+          relationalStore,
+        });
+        created.push(...pair);
+      }
+      res.status(201).json({ created });
+      return;
+    }
+
+    if (!REPORT_TYPES.includes(reportTypeRaw as ReportType)) {
+      res.status(400).json({
+        error: `Invalid reportType. Allowed: ${REPORT_TYPES.join(', ')} or "all".`,
+      });
+      return;
+    }
+
+    const created = generateReportPair({
+      reportType: reportTypeRaw as ReportType,
+      periodKey,
+      generatedBy: actor,
+      relationalStore,
+    });
+    res.status(201).json({ created });
+  });
+
+  app.get('/api/reports/download/:id', (req, res) => {
+    const id = String(req.params.id || '').trim();
+    if (!id) {
+      res.status(400).json({ error: 'Report ID is required.' });
+      return;
+    }
+    const rec = relationalStore.getGeneratedReportById(id);
+    if (!rec) {
+      res.status(404).json({ error: 'Generated report not found.' });
+      return;
+    }
+    const reportsDir = path.resolve(getReportsDir());
+    const resolvedPath = path.resolve(rec.filePath);
+    if (!resolvedPath.startsWith(reportsDir + path.sep)) {
+      res.status(403).json({ error: 'Access denied to file path.' });
+      return;
+    }
+    if (!fs.existsSync(resolvedPath)) {
+      res.status(404).json({ error: 'Report file is no longer present on disk. Please regenerate it.' });
+      return;
+    }
+    const contentType =
+      rec.format === 'pdf'
+        ? 'application/pdf'
+        : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+    res.setHeader('Content-Type', contentType);
+    res.download(resolvedPath, path.basename(rec.fileName));
+  });
+
+  // Safe SQLite VACUUM INTO Backups
+  app.get('/api/backups/sqlite', (_req, res) => {
+    res.json({ backups: relationalStore.listSqliteBackups() });
+  });
+
+  app.post('/api/backups/sqlite/create', (req, res) => {
+    const reason =
+      typeof req.body?.reason === 'string' && req.body.reason.trim()
+        ? req.body.reason.trim().slice(0, 32)
+        : 'manual';
+    const backup = relationalStore.createSafeSqliteBackup(reason);
+    const store = relationalStore.readStore();
+    appendLog(store, 'SQLITE_BACKUP_CREATED', 'backup', `Created safe SQLite backup ${backup.fileName} (${backup.sizeBytes} bytes)`);
+    relationalStore.writeStore(store, false);
+    res.status(201).json({ backup, backups: relationalStore.listSqliteBackups() });
+  });
+
+  // Backups (Legacy JSON snapshots)
   app.get('/api/backups', (_req, res) => {
     const files = fs
       .readdirSync(relationalStore.backupDir)

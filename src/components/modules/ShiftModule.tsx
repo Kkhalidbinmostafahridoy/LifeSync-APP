@@ -1,7 +1,24 @@
-import React, { useState } from 'react';
-import { Calendar, Check, Clock, History } from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  Calendar,
+  Check,
+  Clock,
+  History,
+  Lock,
+  RefreshCw,
+  ShieldAlert,
+  Unlock,
+  XCircle,
+} from 'lucide-react';
 import { useLifeSync } from '../../context/LifeSyncContext.tsx';
 import type { ShiftActivationImpact } from '../../services/plannerEngine.ts';
+import type {
+  EmployeeRecord,
+  MonthlyShiftAssignment,
+  ShiftChangeAuditEntry,
+  TemporaryShiftChange,
+} from '../../services/shiftGovernance.ts';
 import type { Shift } from '../../types/lifesync.ts';
 import {
   addDaysToDateStr,
@@ -12,19 +29,64 @@ import {
 } from '../../utils/dhakaTime.ts';
 import { ShiftConfirmDialog } from '../ShiftConfirmDialog.tsx';
 
+interface TempChangeWithRemaining extends TemporaryShiftChange {
+  remainingDays?: number;
+}
+
+interface GovernanceOverview {
+  todayStr: string;
+  monthKey: string;
+  employees: EmployeeRecord[];
+  monthlyAssignments: MonthlyShiftAssignment[];
+  temporaryChanges: TempChangeWithRemaining[];
+  auditLogs: ShiftChangeAuditEntry[];
+  currentMonthWindow: {
+    isOpen: boolean;
+    currentDhakaDate: string;
+    currentMonthKey: string;
+    dayOfMonth: number;
+    reason: string;
+  };
+  todayEffective: {
+    source: string;
+    effectiveShift: Shift;
+    regularMonthlyShift: Shift | null;
+    activeTempChange: TempChangeWithRemaining | null;
+    remainingTempDays: number;
+  };
+}
+
 export const ShiftModule: React.FC = () => {
   const { store, updateStore, activateShiftRoutine } = useLifeSync();
   const today = getDhakaDateStr();
+  const currentMonthKey = today.slice(0, 7);
 
   const [editingShiftId, setEditingShiftId] = useState<string | null>(null);
   const [shiftDraft, setShiftDraft] = useState<Shift | null>(null);
 
-  const [assignStartDate, setAssignStartDate] = useState(today);
-  const [assignEndDate, setAssignEndDate] = useState(addDaysToDateStr(today, 6));
-  const [assignShiftId, setAssignShiftId] = useState(store.shifts[0]?.id ?? 'shift_morning');
-  const [assignReason, setAssignReason] = useState('Scheduled rotation');
-  const [assignNotice, setAssignNotice] = useState<string | null>(null);
+  const [overview, setOverview] = useState<GovernanceOverview | null>(null);
+  const [loadingGov, setLoadingGov] = useState(false);
 
+  // Section 1: Regular Monthly Shift Assignment (1st–5th day lock)
+  const [monthlyEmpId, setMonthlyEmpId] = useState('emp_primary');
+  const [monthlyKey, setMonthlyKey] = useState(currentMonthKey);
+  const [monthlyShiftId, setMonthlyShiftId] = useState(store.shifts[0]?.id ?? 'shift_morning');
+  const [monthlyActor, setMonthlyActor] = useState(store.settings.userName || 'Admin');
+  const [monthlyNotes, setMonthlyNotes] = useState('');
+  const [monthlyMsg, setMonthlyMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [monthlyBusy, setMonthlyBusy] = useState(false);
+
+  // Section 2: Temporary Shift Change (Independent — allowed even after day 5)
+  const [tempEmpId, setTempEmpId] = useState('emp_primary');
+  const [tempShiftId, setTempShiftId] = useState(store.shifts[1]?.id ?? 'shift_evening');
+  const [tempStartDate, setTempStartDate] = useState(today);
+  const [tempEndDate, setTempEndDate] = useState(addDaysToDateStr(today, 2));
+  const [tempReason, setTempReason] = useState('');
+  const [tempApprover, setTempApprover] = useState(store.settings.userName || 'Admin');
+  const [tempMsg, setTempMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [tempBusy, setTempBusy] = useState(false);
+
+  // Legacy daily roster confirmation dialog
   const [pendingActivation, setPendingActivation] = useState<{
     startDate: string;
     endDate: string;
@@ -33,6 +95,29 @@ export const ShiftModule: React.FC = () => {
     reason: string;
     impact: ShiftActivationImpact;
   } | null>(null);
+
+  const loadGovernance = useCallback(async () => {
+    setLoadingGov(true);
+    try {
+      const res = await fetch('/api/shift-governance/overview');
+      if (res.ok) {
+        const data = (await res.json()) as GovernanceOverview;
+        setOverview(data);
+        if (data.employees.length > 0 && !data.employees.some((e) => e.id === monthlyEmpId)) {
+          setMonthlyEmpId(data.employees[0].id);
+          setTempEmpId(data.employees[0].id);
+        }
+      }
+    } catch {
+      // ignore transient network failure; keep last snapshot
+    } finally {
+      setLoadingGov(false);
+    }
+  }, [monthlyEmpId]);
+
+  useEffect(() => {
+    void loadGovernance();
+  }, [loadGovernance]);
 
   const startEditShift = (shift: Shift) => {
     setEditingShiftId(shift.id);
@@ -57,6 +142,112 @@ export const ShiftModule: React.FC = () => {
     }));
     setEditingShiftId(null);
     setShiftDraft(null);
+  };
+
+  const submitMonthlyAssignment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMonthlyMsg(null);
+    setMonthlyBusy(true);
+    try {
+      const res = await fetch('/api/shift-governance/monthly', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          employeeId: monthlyEmpId,
+          monthKey: monthlyKey,
+          shiftId: monthlyShiftId,
+          actor: monthlyActor.trim() || 'Admin',
+          notes: monthlyNotes.trim(),
+        }),
+      });
+      const data = (await res.json()) as { error?: string; isUpdate?: boolean };
+      if (!res.ok) {
+        setMonthlyMsg({
+          type: 'err',
+          text: data.error || 'Monthly shift assignment is locked for this period.',
+        });
+      } else {
+        setMonthlyMsg({
+          type: 'ok',
+          text: `Regular monthly shift ${data.isUpdate ? 'updated' : 'assigned'} for ${monthlyKey}.`,
+        });
+        setMonthlyNotes('');
+      }
+      await loadGovernance();
+    } catch {
+      setMonthlyMsg({ type: 'err', text: 'Could not reach server to save monthly shift.' });
+    } finally {
+      setMonthlyBusy(false);
+    }
+  };
+
+  const submitTempChange = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setTempMsg(null);
+    if (tempEndDate < tempStartDate) {
+      setTempMsg({ type: 'err', text: 'End date cannot be earlier than start date.' });
+      return;
+    }
+    if (tempReason.trim().length < 3) {
+      setTempMsg({ type: 'err', text: 'Please enter a reason (at least 3 characters).' });
+      return;
+    }
+    setTempBusy(true);
+    try {
+      const res = await fetch('/api/shift-governance/temporary', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          employeeId: tempEmpId,
+          temporaryShiftId: tempShiftId,
+          startDate: tempStartDate,
+          endDate: tempEndDate,
+          reason: tempReason.trim(),
+          approvedBy: tempApprover.trim() || 'Admin',
+        }),
+      });
+      const data = (await res.json()) as { error?: string };
+      if (!res.ok) {
+        setTempMsg({ type: 'err', text: data.error || 'Failed to save temporary shift change.' });
+      } else {
+        setTempMsg({
+          type: 'ok',
+          text: `Temporary shift applied (${tempStartDate} to ${tempEndDate}). Original monthly shift preserved and restores automatically afterward.`,
+        });
+        setTempReason('');
+      }
+      await loadGovernance();
+    } catch {
+      setTempMsg({ type: 'err', text: 'Could not reach server to save temporary shift change.' });
+    } finally {
+      setTempBusy(false);
+    }
+  };
+
+  const cancelTempChange = async (id: string) => {
+    setTempMsg(null);
+    try {
+      const res = await fetch(`/api/shift-governance/temporary/${encodeURIComponent(id)}/cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          actor: tempApprover.trim() || 'Admin',
+          reason: 'Cancelled from Temporary Shift Change console — restored regular monthly shift',
+        }),
+      });
+      const data = (await res.json()) as { error?: string };
+      if (!res.ok) {
+        setTempMsg({ type: 'err', text: data.error || 'Could not cancel temporary shift change.' });
+      } else {
+        setTempMsg({
+          type: 'ok',
+          text: 'Temporary shift cancelled. Regular monthly assigned shift restored automatically.',
+        });
+      }
+      await loadGovernance();
+    } catch {
+      setTempMsg({ type: 'err', text: 'Server error while cancelling temporary shift.' });
+    }
   };
 
   const runActivation = async (
@@ -86,28 +277,24 @@ export const ShiftModule: React.FC = () => {
       return;
     }
     setPendingActivation(null);
-    setAssignNotice(
-      `Assigned ${chosen?.name} effective ${startDate}${endDate !== startDate ? ` – ${endDate}` : ''} and synced routine template.`,
-    );
-    setTimeout(() => setAssignNotice(null), 5000);
-  };
-
-  const applyRangeAssignment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (assignEndDate < assignStartDate) return;
-    await runActivation(
-      assignStartDate,
-      assignEndDate,
-      assignShiftId,
-      assignReason.trim() || 'Manual assignment',
-    );
+    await loadGovernance();
   };
 
   const upcomingDates = Array.from({ length: 14 }, (_, idx) => addDaysToDateStr(today, idx));
-  const shiftChanges = store.shiftAssignments
-    .filter((a) => a.changedFromShiftId)
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   const shiftMap = new Map(store.shifts.map((s) => [s.id, s.name]));
+  const employees = overview?.employees ?? [];
+  const empMap = new Map(employees.map((e) => [e.id, e.fullName]));
+  const win = overview?.currentMonthWindow;
+  const monthlyAssignments = overview?.monthlyAssignments ?? [];
+  const temporaryChanges = overview?.temporaryChanges ?? [];
+  const auditLogs = overview?.auditLogs ?? [];
+
+  const getAuditTone = (type: ShiftChangeAuditEntry['changeType']) => {
+    if (type === 'MONTHLY_LOCKED_BLOCKED') return 'text-rose-600 dark:text-rose-400';
+    if (type === 'TEMP_CREATED') return 'text-amber-700 dark:text-amber-400';
+    if (type === 'TEMP_CANCELLED') return 'text-slate-600 dark:text-slate-400';
+    return 'text-emerald-700 dark:text-emerald-400';
+  };
 
   return (
     <div className="space-y-6">
@@ -136,6 +323,7 @@ export const ShiftModule: React.FC = () => {
           onCancel={() => setPendingActivation(null)}
         />
       )}
+
       {/* Configurable Shift Definitions */}
       <section className="grid grid-cols-1 lg:grid-cols-3 gap-5">
         {store.shifts.map((shift) => {
@@ -148,7 +336,7 @@ export const ShiftModule: React.FC = () => {
               <div className="flex items-start justify-between gap-2">
                 <div>
                   <p className="text-xs font-mono text-slate-500 dark:text-slate-400">
-                    {shift.code} {shift.isOvernight ? '· Overnight' : ''}
+                    {shift.code} {shift.isOvernight ? '· Overnight (next day)' : ''}
                   </p>
                   <h3 className="text-lg font-semibold text-slate-900 dark:text-white mt-0.5">
                     {shift.name}
@@ -278,45 +466,91 @@ export const ShiftModule: React.FC = () => {
         })}
       </section>
 
-      {/* Bulk Shift Assignment with Effective Date & Reason */}
+      {/* SECTION 1: Regular Monthly Shift Assignment (1st–5th Day Lock Rule) */}
       <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
-        <div className="flex items-center gap-2">
-          <Calendar className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-          <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-            Assign Shifts by Effective Date Range
-          </h3>
+        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <Calendar className="w-5 h-5 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
+            <div>
+              <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                Monthly Shift Assignment (Regular Schedule)
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Can only be created or modified from the 1st through the 5th day of each month (Asia/Dhaka). Locked automatically after day 5.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <span
+              className={`inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold rounded-md border ${
+                win?.isOpen
+                  ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                  : 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
+              }`}
+            >
+              {win?.isOpen ? <Unlock className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
+              <span>{win?.isOpen ? 'Window OPEN (Day 1–5)' : `LOCKED (Day ${win?.dayOfMonth ?? '—'})`}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => void loadGovernance()}
+              disabled={loadingGov}
+              className="p-1.5 rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+              title="Refresh governance state"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingGov ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
         </div>
 
-        <form onSubmit={applyRangeAssignment} className="grid grid-cols-1 sm:grid-cols-5 gap-3 items-end">
-          <div>
-            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-              Effective From
-            </label>
-            <input
-              type="date"
-              value={assignStartDate}
-              onChange={(e) => setAssignStartDate(e.target.value)}
-              className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
-            />
+        {win && !win.isOpen && (
+          <div className="p-3 rounded-lg bg-rose-50/80 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 text-xs text-rose-800 dark:text-rose-200 flex items-start gap-2">
+            <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>
+              {win.reason} Submissions after day 5 are strictly rejected and recorded in the audit log. Use the separate Temporary Shift Change section below for mid-month adjustments.
+            </span>
           </div>
+        )}
+
+        <form onSubmit={submitMonthlyAssignment} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end">
           <div>
             <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-              Through Date
-            </label>
-            <input
-              type="date"
-              value={assignEndDate}
-              onChange={(e) => setAssignEndDate(e.target.value)}
-              className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-              Shift
+              Employee
             </label>
             <select
-              value={assignShiftId}
-              onChange={(e) => setAssignShiftId(e.target.value)}
+              value={monthlyEmpId}
+              onChange={(e) => setMonthlyEmpId(e.target.value)}
+              className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+            >
+              {employees.length > 0 ? (
+                employees.map((emp) => (
+                  <option key={emp.id} value={emp.id}>
+                    {emp.fullName} ({emp.employeeCode})
+                  </option>
+                ))
+              ) : (
+                <option value="emp_primary">Primary Employee</option>
+              )}
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+              Target Month
+            </label>
+            <input
+              type="month"
+              value={monthlyKey}
+              onChange={(e) => setMonthlyKey(e.target.value)}
+              className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+              Regular Shift
+            </label>
+            <select
+              value={monthlyShiftId}
+              onChange={(e) => setMonthlyShiftId(e.target.value)}
               className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
             >
               {store.shifts.map((s) => (
@@ -328,45 +562,310 @@ export const ShiftModule: React.FC = () => {
           </div>
           <div>
             <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-              Change Reason
+              Assigned By
             </label>
             <input
               type="text"
-              value={assignReason}
-              onChange={(e) => setAssignReason(e.target.value)}
+              value={monthlyActor}
+              onChange={(e) => setMonthlyActor(e.target.value)}
+              className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+              Notes
+            </label>
+            <input
+              type="text"
+              placeholder="Optional note"
+              value={monthlyNotes}
+              onChange={(e) => setMonthlyNotes(e.target.value)}
               className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
             />
           </div>
           <button
             type="submit"
-            className="px-4 py-2 text-sm font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white"
+            disabled={monthlyBusy}
+            className="px-4 py-2 text-sm font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50"
           >
-            Assign Shift
+            {monthlyBusy ? 'Saving...' : 'Save Monthly Shift'}
           </button>
         </form>
 
-        {assignNotice && (
-          <p className="text-xs font-medium text-emerald-600 dark:text-emerald-400">{assignNotice}</p>
+        {monthlyMsg && (
+          <p
+            className={`text-xs font-medium ${
+              monthlyMsg.type === 'ok'
+                ? 'text-emerald-700 dark:text-emerald-400'
+                : 'text-rose-700 dark:text-rose-400'
+            }`}
+          >
+            {monthlyMsg.text}
+          </p>
         )}
+
+        <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
+          <p className="text-xs font-semibold text-slate-700 dark:text-slate-300 mb-2">
+            Saved Regular Monthly Assignments
+          </p>
+          {monthlyAssignments.length === 0 ? (
+            <p className="text-xs text-slate-500">
+              No monthly shift lock records saved yet. Current schedule falls back to the active roster/default shift.
+            </p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-left">
+                <thead className="text-[11px] uppercase tracking-wider text-slate-500 border-b border-slate-200 dark:border-slate-800">
+                  <tr>
+                    <th className="py-2 pr-3">Month</th>
+                    <th className="py-2 pr-3">Employee</th>
+                    <th className="py-2 pr-3">Assigned Shift</th>
+                    <th className="py-2 pr-3">Assigned By</th>
+                    <th className="py-2 pr-3">Updated</th>
+                    <th className="py-2">Notes</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {monthlyAssignments.map((m) => (
+                    <tr key={m.id}>
+                      <td className="py-2 pr-3 font-mono font-semibold">{m.monthKey}</td>
+                      <td className="py-2 pr-3">{empMap.get(m.employeeId) ?? m.employeeId}</td>
+                      <td className="py-2 pr-3 font-medium">{shiftMap.get(m.shiftId) ?? m.shiftId}</td>
+                      <td className="py-2 pr-3">{m.updatedBy}</td>
+                      <td className="py-2 pr-3 font-mono tabular-nums">{formatIsoToDhaka12h(m.updatedAt)}</td>
+                      <td className="py-2 text-slate-500">{m.notes || '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
       </section>
 
-      {/* 14-Day Roster + Shift Change History */}
+      {/* SECTION 2: Temporary Shift Change (Independent Section — Allowed After Day 5) */}
+      <section className="bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-900/70 rounded-xl p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                Temporary Shift Change
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Independent of regular monthly assignments. Authorized admins may override an employee&apos;s shift for selected dates even after the 5th day. Original regular shift is never modified and restores automatically after the end date.
+              </p>
+            </div>
+          </div>
+          {overview?.todayEffective.activeTempChange && (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold rounded-md bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800 shrink-0">
+              Active Today · {overview.todayEffective.remainingTempDays}d remaining
+            </span>
+          )}
+        </div>
+
+        <form onSubmit={submitTempChange} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end">
+          <div>
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+              Employee
+            </label>
+            <select
+              value={tempEmpId}
+              onChange={(e) => setTempEmpId(e.target.value)}
+              className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+            >
+              {employees.length > 0 ? (
+                employees.map((emp) => (
+                  <option key={emp.id} value={emp.id}>
+                    {emp.fullName}
+                  </option>
+                ))
+              ) : (
+                <option value="emp_primary">Primary Employee</option>
+              )}
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+              Temporary Shift
+            </label>
+            <select
+              value={tempShiftId}
+              onChange={(e) => setTempShiftId(e.target.value)}
+              className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+            >
+              {store.shifts.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+              Start Date
+            </label>
+            <input
+              type="date"
+              value={tempStartDate}
+              onChange={(e) => setTempStartDate(e.target.value)}
+              className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+              End Date
+            </label>
+            <input
+              type="date"
+              value={tempEndDate}
+              onChange={(e) => setTempEndDate(e.target.value)}
+              className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+              Reason (Required)
+            </label>
+            <input
+              type="text"
+              placeholder="e.g. Incident cover"
+              value={tempReason}
+              onChange={(e) => setTempReason(e.target.value)}
+              className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+              Approved By
+            </label>
+            <input
+              type="text"
+              value={tempApprover}
+              onChange={(e) => setTempApprover(e.target.value)}
+              className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+            />
+          </div>
+          <div className="sm:col-span-2 lg:col-span-6 flex items-center justify-between gap-3">
+            {tempMsg ? (
+              <p
+                className={`text-xs font-medium ${
+                  tempMsg.type === 'ok'
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : 'text-rose-700 dark:text-rose-400'
+                }`}
+              >
+                {tempMsg.text}
+              </p>
+            ) : (
+              <span className="text-xs text-slate-500">
+                Overlapping active temporary shift dates are automatically blocked.
+              </span>
+            )}
+            <button
+              type="submit"
+              disabled={tempBusy}
+              className="px-4 py-2 text-sm font-semibold rounded-lg bg-amber-600 hover:bg-amber-700 text-white disabled:opacity-50 shrink-0"
+            >
+              {tempBusy ? 'Applying...' : 'Apply Temporary Shift'}
+            </button>
+          </div>
+        </form>
+
+        <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
+          <p className="text-xs font-semibold text-slate-700 dark:text-slate-300 mb-2">
+            Temporary Shift Change History
+          </p>
+          {temporaryChanges.length === 0 ? (
+            <p className="text-xs text-slate-500">No temporary shift changes recorded.</p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-left">
+                <thead className="text-[11px] uppercase tracking-wider text-slate-500 border-b border-slate-200 dark:border-slate-800">
+                  <tr>
+                    <th className="py-2 pr-3">Employee</th>
+                    <th className="py-2 pr-3">Original</th>
+                    <th className="py-2 pr-3">Temporary</th>
+                    <th className="py-2 pr-3">Dates</th>
+                    <th className="py-2 pr-3">Remaining</th>
+                    <th className="py-2 pr-3">Status</th>
+                    <th className="py-2 pr-3">Reason / Approver</th>
+                    <th className="py-2 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {temporaryChanges.map((tc) => (
+                    <tr key={tc.id}>
+                      <td className="py-2 pr-3 whitespace-nowrap">{empMap.get(tc.employeeId) ?? tc.employeeId}</td>
+                      <td className="py-2 pr-3 whitespace-nowrap text-slate-500">
+                        {shiftMap.get(tc.originalShiftId) ?? tc.originalShiftId}
+                      </td>
+                      <td className="py-2 pr-3 font-semibold whitespace-nowrap">
+                        {shiftMap.get(tc.temporaryShiftId) ?? tc.temporaryShiftId}
+                      </td>
+                      <td className="py-2 pr-3 font-mono tabular-nums whitespace-nowrap">
+                        {tc.startDate} → {tc.endDate}
+                      </td>
+                      <td className="py-2 pr-3 font-mono tabular-nums whitespace-nowrap">
+                        {tc.status === 'active' ? `${tc.remainingDays ?? 0}d` : '—'}
+                      </td>
+                      <td className="py-2 pr-3 uppercase font-semibold whitespace-nowrap">
+                        <span
+                          className={
+                            tc.status === 'active'
+                              ? 'text-amber-700 dark:text-amber-400'
+                              : 'text-slate-500'
+                          }
+                        >
+                          {tc.status}
+                        </span>
+                      </td>
+                      <td className="py-2 pr-3 max-w-xs">
+                        <p className="truncate">{tc.reason}</p>
+                        <p className="text-[11px] text-slate-500">
+                          {tc.approvedBy} · {formatIsoToDhaka12h(tc.createdAt)}
+                        </p>
+                      </td>
+                      <td className="py-2 text-right whitespace-nowrap">
+                        {tc.status === 'active' ? (
+                          <button
+                            type="button"
+                            onClick={() => void cancelTempChange(tc.id)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                          >
+                            <XCircle className="w-3.5 h-3.5" />
+                            <span>Cancel &amp; Restore</span>
+                          </button>
+                        ) : (
+                          <span className="text-[11px] text-slate-400">Restored</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* 14-Day Roster + Combined Shift Governance Audit Trail */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <section className="lg:col-span-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+        <section className="lg:col-span-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
           <div className="flex items-center gap-2 mb-4">
             <Clock className="w-4 h-4 text-slate-500" />
             <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-              14-Day Shift Roster
+              14-Day Daily Roster
             </h3>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
             {upcomingDates.map((d) => {
               const assigned = store.shiftAssignments.find((a) => a.date === d);
               const currentId = assigned?.shiftId ?? store.settings.defaultShiftId;
               return (
                 <div
                   key={d}
-                  className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 flex items-center justify-between gap-2"
+                  className="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 flex items-center justify-between gap-2"
                 >
                   <span className="text-xs font-mono tabular-nums font-medium">{d}</span>
                   <select
@@ -389,26 +888,33 @@ export const ShiftModule: React.FC = () => {
           </div>
         </section>
 
-        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+        <section className="lg:col-span-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
           <div className="flex items-center gap-2 mb-3">
             <History className="w-4 h-4 text-slate-500" />
             <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-              Shift Change History
+              Shift Governance Audit Trail
             </h3>
           </div>
-          {shiftChanges.length === 0 ? (
-            <p className="text-xs text-slate-500">No shift changes recorded yet.</p>
+          {auditLogs.length === 0 ? (
+            <p className="text-xs text-slate-500">
+              No monthly or temporary shift governance events recorded yet.
+            </p>
           ) : (
             <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-80 overflow-y-auto text-xs">
-              {shiftChanges.slice(0, 15).map((ch) => (
-                <div key={ch.id} className="py-2.5">
-                  <p className="font-mono font-medium">
-                    {ch.date} · {shiftMap.get(ch.changedFromShiftId ?? '') ?? ch.changedFromShiftId} →{' '}
-                    {shiftMap.get(ch.shiftId) ?? ch.shiftId}
-                  </p>
-                  <p className="text-slate-500 mt-0.5">
-                    {ch.changeReason || 'Updated'} · {formatIsoToDhaka12h(ch.updatedAt)}
-                  </p>
+              {auditLogs.map((log) => (
+                <div key={log.id} className="py-2.5 flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+                  <div>
+                    <p className={`font-mono font-semibold ${getAuditTone(log.changeType)}`}>
+                      {log.changeType}
+                      {log.monthKey ? ` · ${log.monthKey}` : ''}
+                      {log.startDate && log.endDate ? ` · ${log.startDate} → ${log.endDate}` : ''}
+                    </p>
+                    <p className="text-slate-700 dark:text-slate-300 mt-0.5">{log.reason}</p>
+                  </div>
+                  <div className="text-[11px] text-slate-500 shrink-0 sm:text-right font-mono">
+                    <p>{log.actor}</p>
+                    <p>{formatIsoToDhaka12h(log.createdAt)}</p>
+                  </div>
                 </div>
               ))}
             </div>

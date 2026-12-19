@@ -1,10 +1,43 @@
-import React, { useMemo, useState } from 'react';
-import { Download, FileSpreadsheet, FileText, Settings2 } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Database,
+  Download,
+  FileSpreadsheet,
+  FileText,
+  HardDrive,
+  RefreshCw,
+  Settings2,
+} from 'lucide-react';
 import { useLifeSync } from '../../context/LifeSyncContext.tsx';
 import { computeMonthlyAttendanceSummary } from '../../services/attendanceEngine.ts';
 import { exportMonthlyExcelReport, exportMonthlyPdfReport } from '../../services/exportService.ts';
+import type { GeneratedReportRecord } from '../../services/shiftGovernance.ts';
 import type { FinePolicy } from '../../types/lifesync.ts';
-import { formatDuration, getDhakaParts } from '../../utils/dhakaTime.ts';
+import { formatDuration, formatIsoToDhaka12h, getDhakaParts } from '../../utils/dhakaTime.ts';
+
+interface SqliteBackupEntry {
+  fileName: string;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+const REPORT_TYPE_META: Array<{ key: GeneratedReportRecord['reportType']; label: string; desc: string }> = [
+  { key: 'daily', label: 'Daily Attendance', desc: 'Today’s punches, late/early, net worked & OT' },
+  { key: 'weekly', label: 'Weekly Attendance', desc: 'Last 7 days summary in Asia/Dhaka' },
+  { key: 'monthly', label: 'Monthly Attendance', desc: 'Full selected month ledger & regular shift' },
+  { key: 'employee', label: 'Employee-wise Report', desc: 'Employee attendance totals & hours' },
+  { key: 'shift', label: 'Shift-wise Report', desc: 'Morning, Evening & Night breakdown' },
+  { key: 'late', label: 'Late Arrival Report', desc: 'Filtered dates with late minutes > 0' },
+  { key: 'overtime', label: 'Overtime Report', desc: 'Filtered dates with overtime > 0' },
+  { key: 'temporary_shifts', label: 'Temporary Shift Changes', desc: 'Overrides, reasons, approvers & dates' },
+  { key: 'breaks_leaves', label: 'Break & Leave Report', desc: 'Office breaks & leave history' },
+];
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 
 export const ReportsModule: React.FC = () => {
   const { store, updateStore } = useLifeSync();
@@ -15,7 +48,101 @@ export const ReportsModule: React.FC = () => {
   const [showPolicyEditor, setShowPolicyEditor] = useState(false);
   const [policyDraft, setPolicyDraft] = useState<FinePolicy>(store.settings.finePolicy);
 
+  const [latestByType, setLatestByType] = useState<
+    Record<string, { pdf: GeneratedReportRecord | null; xlsx: GeneratedReportRecord | null }>
+  >({});
+  const [backups, setBackups] = useState<SqliteBackupEntry[]>([]);
+  const [busyType, setBusyType] = useState<string | null>(null);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [hubNotice, setHubNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
   const [selYear, selMonth] = monthValue.split('-').map(Number);
+
+  const loadHub = useCallback(async () => {
+    try {
+      const [rptRes, bakRes] = await Promise.all([
+        fetch('/api/reports/generated?limit=120'),
+        fetch('/api/backups/sqlite'),
+      ]);
+      if (rptRes.ok) {
+        const data = (await rptRes.json()) as {
+          latestByType: Record<string, { pdf: GeneratedReportRecord | null; xlsx: GeneratedReportRecord | null }>;
+        };
+        setLatestByType(data.latestByType || {});
+      }
+      if (bakRes.ok) {
+        const data = (await bakRes.json()) as { backups: SqliteBackupEntry[] };
+        setBackups(data.backups || []);
+      }
+    } catch {
+      // keep existing UI state
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadHub();
+  }, [loadHub]);
+
+  const generateServerReport = async (reportType: string) => {
+    setHubNotice(null);
+    setBusyType(reportType);
+    try {
+      const periodKey =
+        reportType === 'daily' || reportType === 'weekly' ? undefined : monthValue;
+      const res = await fetch('/api/reports/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          reportType,
+          periodKey,
+          actor: store.settings.userName || 'Manual',
+        }),
+      });
+      const data = (await res.json()) as { error?: string; created?: GeneratedReportRecord[] };
+      if (!res.ok) {
+        setHubNotice({ type: 'err', text: data.error || 'Failed to generate report files.' });
+      } else {
+        setHubNotice({
+          type: 'ok',
+          text:
+            reportType === 'all'
+              ? `Generated ${data.created?.length ?? 0} PDF & Excel report files successfully.`
+              : `Generated PDF & Excel pair for "${reportType}". Ready to download below.`,
+        });
+      }
+      await loadHub();
+    } catch {
+      setHubNotice({ type: 'err', text: 'Could not reach server to generate reports.' });
+    } finally {
+      setBusyType(null);
+    }
+  };
+
+  const triggerSqliteBackup = async () => {
+    setHubNotice(null);
+    setBackupBusy(true);
+    try {
+      const res = await fetch('/api/backups/sqlite/create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'manual' }),
+      });
+      const data = (await res.json()) as { error?: string; backup?: SqliteBackupEntry };
+      if (!res.ok) {
+        setHubNotice({ type: 'err', text: data.error || 'Backup failed.' });
+      } else if (data.backup) {
+        setHubNotice({
+          type: 'ok',
+          text: `Safe SQLite backup created: ${data.backup.fileName} (${formatBytes(data.backup.sizeBytes)}).`,
+        });
+      }
+      await loadHub();
+    } catch {
+      setHubNotice({ type: 'err', text: 'Could not create SQLite backup.' });
+    } finally {
+      setBackupBusy(false);
+    }
+  };
 
   const summary = useMemo(
     () =>
@@ -49,7 +176,7 @@ export const ReportsModule: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      {/* Header & Exports */}
+      {/* Header & Quick Client Exports */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div className="flex items-center gap-3">
           <label className="text-xs font-medium text-slate-500">Report Month:</label>
@@ -84,7 +211,7 @@ export const ReportsModule: React.FC = () => {
             className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white"
           >
             <FileSpreadsheet className="w-3.5 h-3.5" />
-            <span>Export Excel (.xlsx)</span>
+            <span>Quick Excel (.xlsx)</span>
           </button>
 
           <button
@@ -100,10 +227,164 @@ export const ReportsModule: React.FC = () => {
             className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white"
           >
             <FileText className="w-3.5 h-3.5" />
-            <span>Export PDF</span>
+            <span>Quick PDF</span>
           </button>
         </div>
       </div>
+
+      {/* Automatic PDF & Excel Reports Hub (9 Permanent Server-Side Reports) */}
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+              Automatic PDF &amp; Excel Reports Hub
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Reports automatically refresh on check-in, check-out, shift changes, and daily rollover. Stored permanently with real .pdf and .xlsx downloads.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={busyType !== null}
+            onClick={() => void generateServerReport('all')}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-slate-200 disabled:opacity-50 shrink-0"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${busyType === 'all' ? 'animate-spin' : ''}`} />
+            <span>{busyType === 'all' ? 'Generating All...' : 'Generate All 9 Reports'}</span>
+          </button>
+        </div>
+
+        {hubNotice && (
+          <p
+            className={`text-xs font-medium ${
+              hubNotice.type === 'ok'
+                ? 'text-emerald-700 dark:text-emerald-400'
+                : 'text-rose-700 dark:text-rose-400'
+            }`}
+          >
+            {hubNotice.text}
+          </p>
+        )}
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs text-left">
+            <thead className="text-[11px] uppercase tracking-wider text-slate-500 border-b border-slate-200 dark:border-slate-800">
+              <tr>
+                <th className="py-2 pr-3">Report Type</th>
+                <th className="py-2 pr-3">Latest Generated</th>
+                <th className="py-2 pr-3">Records</th>
+                <th className="py-2 pr-3">Downloads</th>
+                <th className="py-2 text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              {REPORT_TYPE_META.map((meta) => {
+                const pair = latestByType[meta.key];
+                const pdf = pair?.pdf ?? null;
+                const xlsx = pair?.xlsx ?? null;
+                const latestTs = pdf?.generatedAt || xlsx?.generatedAt || null;
+                const recCount = pdf?.recordCount ?? xlsx?.recordCount ?? null;
+                return (
+                  <tr key={meta.key}>
+                    <td className="py-2.5 pr-3">
+                      <p className="font-semibold text-slate-900 dark:text-white">{meta.label}</p>
+                      <p className="text-[11px] text-slate-500">{meta.desc}</p>
+                    </td>
+                    <td className="py-2.5 pr-3 font-mono tabular-nums whitespace-nowrap text-slate-600 dark:text-slate-300">
+                      {latestTs ? formatIsoToDhaka12h(latestTs) : 'Not generated yet'}
+                    </td>
+                    <td className="py-2.5 pr-3 font-mono tabular-nums whitespace-nowrap">
+                      {recCount !== null ? recCount : '—'}
+                    </td>
+                    <td className="py-2.5 pr-3 whitespace-nowrap">
+                      <div className="flex items-center gap-2">
+                        {pdf ? (
+                          <a
+                            href={`/api/reports/download/${encodeURIComponent(pdf.id)}`}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/30 font-medium"
+                          >
+                            <Download className="w-3 h-3" />
+                            <span>PDF</span>
+                          </a>
+                        ) : (
+                          <span className="text-slate-400">PDF —</span>
+                        )}
+                        {xlsx ? (
+                          <a
+                            href={`/api/reports/download/${encodeURIComponent(xlsx.id)}`}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 font-medium"
+                          >
+                            <Download className="w-3 h-3" />
+                            <span>Excel</span>
+                          </a>
+                        ) : (
+                          <span className="text-slate-400">Excel —</span>
+                        )}
+                      </div>
+                    </td>
+                    <td className="py-2.5 text-right whitespace-nowrap">
+                      <button
+                        type="button"
+                        disabled={busyType !== null}
+                        onClick={() => void generateServerReport(meta.key)}
+                        className="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 font-medium"
+                      >
+                        {busyType === meta.key ? 'Working...' : 'Regenerate'}
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* Permanent SQLite Storage & Safe Daily Backups */}
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <Database className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+            <div>
+              <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                Permanent Data Storage &amp; Safe SQLite Backups
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                All attendance, shifts, overrides, breaks, leaves, and reports are stored permanently in SQLite with automatic daily safe backups (up to 30 retained).
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={backupBusy}
+            onClick={() => void triggerSqliteBackup()}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-50 shrink-0"
+          >
+            <HardDrive className="w-3.5 h-3.5" />
+            <span>{backupBusy ? 'Creating Backup...' : 'Create Backup Now'}</span>
+          </button>
+        </div>
+
+        {backups.length === 0 ? (
+          <p className="text-xs text-slate-500">No SQLite backup files found yet.</p>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+            {backups.slice(0, 9).map((bk) => (
+              <div
+                key={bk.fileName}
+                className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/60"
+              >
+                <p className="font-mono font-medium truncate" title={bk.fileName}>
+                  {bk.fileName}
+                </p>
+                <p className="text-[11px] text-slate-500 mt-1 font-mono tabular-nums">
+                  {formatBytes(bk.sizeBytes)} · {formatIsoToDhaka12h(bk.createdAt)}
+                </p>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
 
       {/* Configurable Fine Policy Editor */}
       {showPolicyEditor && (
@@ -111,15 +392,13 @@ export const ReportsModule: React.FC = () => {
           onSubmit={saveFinePolicy}
           className="bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-900 rounded-xl p-5 space-y-4"
         >
-          <div className="flex items-center justify-between">
-            <div>
-              <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-                Configure Office Fine / Penalty Rules
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Enter your organization&apos;s exact deduction rates. LifeSync never assumes penalty amounts without your configuration.
-              </p>
-            </div>
+          <div>
+            <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+              Configure Office Fine / Penalty Rules
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Enter your organization&apos;s exact deduction rates. LifeSync never assumes penalty amounts without your configuration.
+            </p>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-4 gap-4 text-xs">
@@ -327,13 +606,6 @@ export const ReportsModule: React.FC = () => {
           </div>
         </div>
       </section>
-
-      <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-2">
-        <Download className="w-3.5 h-3.5" />
-        <span>
-          Excel exports include 4 sheets (Summary, Attendance Ledger, Audit Log). PDF exports format a printable monthly report in Asia/Dhaka time.
-        </span>
-      </div>
     </div>
   );
 };

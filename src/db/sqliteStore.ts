@@ -28,6 +28,14 @@ import type {
   WeeklyReview,
 } from '../types/lifesync.ts';
 import { createBaseStore, createDefaultRoutineTemplates, createDemoSeededStore } from '../services/seedData.ts';
+import type {
+  DepartmentRecord,
+  EmployeeRecord,
+  GeneratedReportRecord,
+  MonthlyShiftAssignment,
+  ShiftChangeAuditEntry,
+  TemporaryShiftChange,
+} from '../services/shiftGovernance.ts';
 import { getDhakaDateStr } from '../utils/dhakaTime.ts';
 
 export class RelationalStore {
@@ -433,11 +441,129 @@ export class RelationalStore {
         ON time_management_sessions(status) WHERE status = 'active';
       CREATE INDEX IF NOT EXISTS idx_tm_started_at
         ON time_management_sessions(started_at DESC);
+
+      CREATE TABLE IF NOT EXISTS departments (
+        id TEXT PRIMARY KEY,
+        code TEXT UNIQUE NOT NULL,
+        name TEXT UNIQUE NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS employees_profile (
+        id TEXT PRIMARY KEY,
+        employee_code TEXT UNIQUE NOT NULL,
+        full_name TEXT NOT NULL,
+        email TEXT UNIQUE NOT NULL,
+        department_id TEXT NOT NULL REFERENCES departments(id),
+        designation TEXT NOT NULL DEFAULT 'Employee',
+        default_shift_id TEXT NOT NULL DEFAULT 'shift_evening',
+        status TEXT NOT NULL DEFAULT 'active',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS monthly_shift_assignments (
+        id TEXT PRIMARY KEY,
+        employee_id TEXT NOT NULL,
+        month_key TEXT NOT NULL,
+        shift_id TEXT NOT NULL,
+        assigned_by TEXT NOT NULL,
+        assigned_at TEXT NOT NULL,
+        updated_by TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        notes TEXT NOT NULL DEFAULT '',
+        UNIQUE(employee_id, month_key)
+      );
+      CREATE INDEX IF NOT EXISTS idx_monthly_shift_emp_month
+        ON monthly_shift_assignments(employee_id, month_key DESC);
+
+      CREATE TABLE IF NOT EXISTS temporary_shift_changes (
+        id TEXT PRIMARY KEY,
+        employee_id TEXT NOT NULL,
+        original_shift_id TEXT NOT NULL,
+        temporary_shift_id TEXT NOT NULL,
+        start_date TEXT NOT NULL,
+        end_date TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        approved_by TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','cancelled','completed')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        CHECK (end_date >= start_date)
+      );
+      CREATE INDEX IF NOT EXISTS idx_temp_shift_emp_dates
+        ON temporary_shift_changes(employee_id, status, start_date, end_date);
+
+      CREATE TABLE IF NOT EXISTS shift_change_audit_logs (
+        id TEXT PRIMARY KEY,
+        change_type TEXT NOT NULL,
+        employee_id TEXT NOT NULL,
+        month_key TEXT,
+        start_date TEXT,
+        end_date TEXT,
+        original_shift_id TEXT,
+        new_shift_id TEXT,
+        actor TEXT NOT NULL,
+        reason TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_shift_audit_created
+        ON shift_change_audit_logs(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS generated_reports (
+        id TEXT PRIMARY KEY,
+        report_type TEXT NOT NULL,
+        period_key TEXT NOT NULL,
+        format TEXT NOT NULL CHECK (format IN ('pdf','xlsx')),
+        file_name TEXT NOT NULL,
+        file_path TEXT NOT NULL,
+        file_size_bytes INTEGER NOT NULL DEFAULT 0,
+        record_count INTEGER NOT NULL DEFAULT 0,
+        generated_by TEXT NOT NULL DEFAULT 'auto',
+        generated_at TEXT NOT NULL,
+        summary_json TEXT NOT NULL DEFAULT '{}'
+      );
+      CREATE INDEX IF NOT EXISTS idx_generated_reports_type_date
+        ON generated_reports(report_type, period_key, generated_at DESC);
     `);
 
     const cols = this.db.prepare('PRAGMA table_info(generated_daily_schedules)').all() as Array<{ name: string }>;
     if (!cols.some((c) => c.name === 'schedule_version')) {
       this.db.exec('ALTER TABLE generated_daily_schedules ADD COLUMN schedule_version INTEGER NOT NULL DEFAULT 1');
+    }
+
+    // Seed default departments & primary employee if empty
+    const nowIso = new Date().toISOString();
+    const deptCnt = this.db.prepare('SELECT COUNT(*) AS cnt FROM departments').get() as { cnt: number };
+    if (deptCnt.cnt === 0) {
+      const insDept = this.db.prepare(
+        `INSERT OR IGNORE INTO departments (id, code, name, description, created_at) VALUES (?, ?, ?, ?, ?)`,
+      );
+      insDept.run('dept_eng', 'ENG', 'Software Engineering', 'Product development and systems engineering', nowIso);
+      insDept.run('dept_ops', 'OPS', 'Operations & Support', '24/7 shift-based operations', nowIso);
+      insDept.run('dept_hr', 'HR', 'Human Resources', 'People ops and attendance administration', nowIso);
+    }
+
+    const empCnt = this.db.prepare('SELECT COUNT(*) AS cnt FROM employees_profile').get() as { cnt: number };
+    if (empCnt.cnt === 0) {
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO employees_profile
+             (id, employee_code, full_name, email, department_id, designation, default_shift_id, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
+        )
+        .run(
+          'emp_primary',
+          'EMP-001',
+          'Khalid Bin Mostafa Hridoy',
+          'hridoymn183@gmail.com',
+          'dept_eng',
+          'Software Engineer',
+          'shift_night',
+          nowIso,
+          nowIso,
+        );
     }
   }
 
@@ -635,6 +761,396 @@ export class RelationalStore {
       triggerReason: row.trigger_reason,
       notes: row.notes,
     }));
+  }
+
+  public listDepartments(): DepartmentRecord[] {
+    const rows = this.db
+      .prepare(`SELECT id, code, name, description, created_at FROM departments ORDER BY name ASC`)
+      .all() as Array<{ id: string; code: string; name: string; description: string; created_at: string }>;
+    return rows.map((r) => ({ id: r.id, code: r.code, name: r.name, description: r.description, createdAt: r.created_at }));
+  }
+
+  public listEmployees(): EmployeeRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, employee_code, full_name, email, department_id, designation, default_shift_id, status, created_at, updated_at
+           FROM employees_profile ORDER BY employee_code ASC`,
+      )
+      .all() as Array<{
+      id: string;
+      employee_code: string;
+      full_name: string;
+      email: string;
+      department_id: string;
+      designation: string;
+      default_shift_id: string;
+      status: string;
+      created_at: string;
+      updated_at: string;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      employeeCode: r.employee_code,
+      fullName: r.full_name,
+      email: r.email,
+      departmentId: r.department_id,
+      designation: r.designation,
+      defaultShiftId: r.default_shift_id,
+      status: r.status,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    }));
+  }
+
+  public listMonthlyShiftAssignments(employeeId?: string): MonthlyShiftAssignment[] {
+    const rows = employeeId
+      ? (this.db
+          .prepare(
+            `SELECT id, employee_id, month_key, shift_id, assigned_by, assigned_at, updated_by, updated_at, notes
+               FROM monthly_shift_assignments WHERE employee_id = ? ORDER BY month_key DESC`,
+          )
+          .all(employeeId) as Array<Record<string, string>>)
+      : (this.db
+          .prepare(
+            `SELECT id, employee_id, month_key, shift_id, assigned_by, assigned_at, updated_by, updated_at, notes
+               FROM monthly_shift_assignments ORDER BY month_key DESC, employee_id ASC`,
+          )
+          .all() as Array<Record<string, string>>);
+    return rows.map((r) => ({
+      id: r.id,
+      employeeId: r.employee_id,
+      monthKey: r.month_key,
+      shiftId: r.shift_id,
+      assignedBy: r.assigned_by,
+      assignedAt: r.assigned_at,
+      updatedBy: r.updated_by,
+      updatedAt: r.updated_at,
+      notes: r.notes,
+    }));
+  }
+
+  public upsertMonthlyShiftAssignment(params: {
+    id: string;
+    employeeId: string;
+    monthKey: string;
+    shiftId: string;
+    actor: string;
+    notes: string;
+    nowIso: string;
+  }): { record: MonthlyShiftAssignment; isUpdate: boolean; previousShiftId: string | null } {
+    const existing = this.db
+      .prepare(
+        `SELECT id, shift_id, assigned_by, assigned_at FROM monthly_shift_assignments
+          WHERE employee_id = ? AND month_key = ?`,
+      )
+      .get(params.employeeId, params.monthKey) as
+      | { id: string; shift_id: string; assigned_by: string; assigned_at: string }
+      | undefined;
+
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE monthly_shift_assignments
+              SET shift_id = ?, updated_by = ?, updated_at = ?, notes = ?
+            WHERE id = ?`,
+        )
+        .run(params.shiftId, params.actor, params.nowIso, params.notes, existing.id);
+      return {
+        record: {
+          id: existing.id,
+          employeeId: params.employeeId,
+          monthKey: params.monthKey,
+          shiftId: params.shiftId,
+          assignedBy: existing.assigned_by,
+          assignedAt: existing.assigned_at,
+          updatedBy: params.actor,
+          updatedAt: params.nowIso,
+          notes: params.notes,
+        },
+        isUpdate: true,
+        previousShiftId: existing.shift_id,
+      };
+    }
+
+    this.db
+      .prepare(
+        `INSERT INTO monthly_shift_assignments
+           (id, employee_id, month_key, shift_id, assigned_by, assigned_at, updated_by, updated_at, notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        params.id,
+        params.employeeId,
+        params.monthKey,
+        params.shiftId,
+        params.actor,
+        params.nowIso,
+        params.actor,
+        params.nowIso,
+        params.notes,
+      );
+    return {
+      record: {
+        id: params.id,
+        employeeId: params.employeeId,
+        monthKey: params.monthKey,
+        shiftId: params.shiftId,
+        assignedBy: params.actor,
+        assignedAt: params.nowIso,
+        updatedBy: params.actor,
+        updatedAt: params.nowIso,
+        notes: params.notes,
+      },
+      isUpdate: false,
+      previousShiftId: null,
+    };
+  }
+
+  public listTemporaryShiftChanges(employeeId?: string): TemporaryShiftChange[] {
+    const rows = employeeId
+      ? (this.db
+          .prepare(
+            `SELECT id, employee_id, original_shift_id, temporary_shift_id, start_date, end_date,
+                    reason, approved_by, status, created_at, updated_at
+               FROM temporary_shift_changes WHERE employee_id = ? ORDER BY start_date DESC, created_at DESC`,
+          )
+          .all(employeeId) as Array<Record<string, string>>)
+      : (this.db
+          .prepare(
+            `SELECT id, employee_id, original_shift_id, temporary_shift_id, start_date, end_date,
+                    reason, approved_by, status, created_at, updated_at
+               FROM temporary_shift_changes ORDER BY start_date DESC, created_at DESC`,
+          )
+          .all() as Array<Record<string, string>>);
+    return rows.map((r) => ({
+      id: r.id,
+      employeeId: r.employee_id,
+      originalShiftId: r.original_shift_id,
+      temporaryShiftId: r.temporary_shift_id,
+      startDate: r.start_date,
+      endDate: r.end_date,
+      reason: r.reason,
+      approvedBy: r.approved_by,
+      status: r.status as TemporaryShiftChange['status'],
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    }));
+  }
+
+  public createTemporaryShiftChange(tc: TemporaryShiftChange): TemporaryShiftChange {
+    this.db
+      .prepare(
+        `INSERT INTO temporary_shift_changes
+           (id, employee_id, original_shift_id, temporary_shift_id, start_date, end_date,
+            reason, approved_by, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        tc.id,
+        tc.employeeId,
+        tc.originalShiftId,
+        tc.temporaryShiftId,
+        tc.startDate,
+        tc.endDate,
+        tc.reason,
+        tc.approvedBy,
+        tc.status,
+        tc.createdAt,
+        tc.updatedAt,
+      );
+    return tc;
+  }
+
+  public cancelTemporaryShiftChange(id: string, nowIso: string): TemporaryShiftChange | null {
+    const existing = this.listTemporaryShiftChanges().find((t) => t.id === id);
+    if (!existing) return null;
+    this.db
+      .prepare(`UPDATE temporary_shift_changes SET status = 'cancelled', updated_at = ? WHERE id = ?`)
+      .run(nowIso, id);
+    return { ...existing, status: 'cancelled', updatedAt: nowIso };
+  }
+
+  public appendShiftAuditLog(entry: ShiftChangeAuditEntry) {
+    this.db
+      .prepare(
+        `INSERT INTO shift_change_audit_logs
+           (id, change_type, employee_id, month_key, start_date, end_date,
+            original_shift_id, new_shift_id, actor, reason, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        entry.id,
+        entry.changeType,
+        entry.employeeId,
+        entry.monthKey,
+        entry.startDate,
+        entry.endDate,
+        entry.originalShiftId,
+        entry.newShiftId,
+        entry.actor,
+        entry.reason,
+        entry.createdAt,
+      );
+  }
+
+  public listShiftAuditLogs(limit = 50): ShiftChangeAuditEntry[] {
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT id, change_type, employee_id, month_key, start_date, end_date,
+                original_shift_id, new_shift_id, actor, reason, created_at
+           FROM shift_change_audit_logs ORDER BY created_at DESC LIMIT ?`,
+      )
+      .all(safeLimit) as Array<Record<string, string | null>>;
+    return rows.map((r) => ({
+      id: r.id ?? '',
+      changeType: (r.change_type ?? 'MONTHLY_ASSIGNED') as ShiftChangeAuditEntry['changeType'],
+      employeeId: r.employee_id ?? 'emp_primary',
+      monthKey: r.month_key,
+      startDate: r.start_date,
+      endDate: r.end_date,
+      originalShiftId: r.original_shift_id,
+      newShiftId: r.new_shift_id,
+      actor: r.actor ?? 'Admin',
+      reason: r.reason ?? '',
+      createdAt: r.created_at ?? '',
+    }));
+  }
+
+  public saveGeneratedReportRecord(rec: GeneratedReportRecord) {
+    this.db
+      .prepare(
+        `INSERT INTO generated_reports
+           (id, report_type, period_key, format, file_name, file_path, file_size_bytes,
+            record_count, generated_by, generated_at, summary_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        rec.id,
+        rec.reportType,
+        rec.periodKey,
+        rec.format,
+        rec.fileName,
+        rec.filePath,
+        rec.fileSizeBytes,
+        rec.recordCount,
+        rec.generatedBy,
+        rec.generatedAt,
+        rec.summaryJson,
+      );
+    return rec;
+  }
+
+  public listGeneratedReports(limit = 60): GeneratedReportRecord[] {
+    const safeLimit = Math.max(1, Math.min(300, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT id, report_type, period_key, format, file_name, file_path, file_size_bytes,
+                record_count, generated_by, generated_at, summary_json
+           FROM generated_reports ORDER BY generated_at DESC LIMIT ?`,
+      )
+      .all(safeLimit) as Array<Record<string, string | number>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      reportType: String(r.report_type) as GeneratedReportRecord['reportType'],
+      periodKey: String(r.period_key),
+      format: String(r.format) as 'pdf' | 'xlsx',
+      fileName: String(r.file_name),
+      filePath: String(r.file_path),
+      fileSizeBytes: Number(r.file_size_bytes),
+      recordCount: Number(r.record_count),
+      generatedBy: String(r.generated_by),
+      generatedAt: String(r.generated_at),
+      summaryJson: String(r.summary_json),
+    }));
+  }
+
+  public getGeneratedReportById(id: string): GeneratedReportRecord | null {
+    const r = this.db
+      .prepare(
+        `SELECT id, report_type, period_key, format, file_name, file_path, file_size_bytes,
+                record_count, generated_by, generated_at, summary_json
+           FROM generated_reports WHERE id = ?`,
+      )
+      .get(id) as Record<string, string | number> | undefined;
+    if (!r) return null;
+    return {
+      id: String(r.id),
+      reportType: String(r.report_type) as GeneratedReportRecord['reportType'],
+      periodKey: String(r.period_key),
+      format: String(r.format) as 'pdf' | 'xlsx',
+      fileName: String(r.file_name),
+      filePath: String(r.file_path),
+      fileSizeBytes: Number(r.file_size_bytes),
+      recordCount: Number(r.record_count),
+      generatedBy: String(r.generated_by),
+      generatedAt: String(r.generated_at),
+      summaryJson: String(r.summary_json),
+    };
+  }
+
+  public createSafeSqliteBackup(reason = 'manual'): {
+    fileName: string;
+    filePath: string;
+    sizeBytes: number;
+    createdAt: string;
+    reason: string;
+  } {
+    const todayKey = getDhakaDateStr();
+    const safeReason = reason.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32) || 'backup';
+    const fileName =
+      safeReason === 'daily_auto'
+        ? `lifesync_auto_${todayKey}.db`
+        : `lifesync_${safeReason}_${todayKey}_${Date.now()}.db`;
+    const filePath = path.join(this.backupDir, fileName);
+    if (safeReason === 'daily_auto' && fs.existsSync(filePath)) {
+      return {
+        fileName,
+        filePath,
+        sizeBytes: fs.statSync(filePath).size,
+        createdAt: fs.statSync(filePath).mtime.toISOString(),
+        reason: safeReason,
+      };
+    }
+    this.db.exec(`VACUUM INTO '${filePath.replace(/'/g, "''")}'`);
+    // Keep up to 30 daily auto backups
+    const autos = fs
+      .readdirSync(this.backupDir)
+      .filter((f) => f.startsWith('lifesync_auto_') && f.endsWith('.db'))
+      .sort();
+    if (autos.length > 30) {
+      for (const old of autos.slice(0, autos.length - 30)) {
+        try {
+          fs.unlinkSync(path.join(this.backupDir, old));
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return {
+      fileName,
+      filePath,
+      sizeBytes: fs.statSync(filePath).size,
+      createdAt: new Date().toISOString(),
+      reason: safeReason,
+    };
+  }
+
+  public listSqliteBackups() {
+    if (!fs.existsSync(this.backupDir)) return [];
+    return fs
+      .readdirSync(this.backupDir)
+      .filter((f) => f.endsWith('.db'))
+      .map((name) => {
+        const full = path.join(this.backupDir, name);
+        const st = fs.statSync(full);
+        return {
+          fileName: name,
+          sizeBytes: st.size,
+          createdAt: st.mtime.toISOString(),
+        };
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
   private migrateLegacyJsonIfNeeded(legacyJsonPath: string) {

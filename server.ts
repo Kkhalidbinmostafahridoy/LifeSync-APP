@@ -272,6 +272,9 @@ function extractBearerToken(req: express.Request): string | null {
 
 function isAllowedOrigin(origin: string, req: express.Request): boolean {
   try {
+    if (origin === 'capacitor://localhost' || origin === 'ionic://localhost') {
+      return true;
+    }
     const parsed = new URL(origin);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
     const forwardedHost = (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim();

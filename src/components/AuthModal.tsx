@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
+import { useLifeSync } from '../context/LifeSyncContext.tsx';
 import { isLikelyStaticApkShell } from '../utils/apiClient.ts';
 
 export const AuthModal: React.FC = () => {
@@ -26,6 +27,7 @@ export const AuthModal: React.FC = () => {
     signUp,
     checkConnection,
   } = useAuth();
+  const { needsServerConfig } = useLifeSync();
   const [mode, setMode] = useState<'signin' | 'signup'>(authModalMode);
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -45,10 +47,10 @@ export const AuthModal: React.FC = () => {
     setConnStatus(null);
     setServerDraft(serverUrl);
     setServerSavedMsg(null);
-    if (isLikelyStaticApkShell()) {
+    if (isLikelyStaticApkShell() || needsServerConfig) {
       setShowServerConfig(true);
     }
-  }, [authModalMode, authModalOpen, serverUrl]);
+  }, [authModalMode, authModalOpen, serverUrl, needsServerConfig]);
 
   if (!authModalOpen) return null;
 
@@ -92,19 +94,26 @@ export const AuthModal: React.FC = () => {
     }
   };
 
-  const handleSaveServerUrl = () => {
+  const handleSaveServerUrl = async () => {
     setServerSavedMsg(null);
     setError(null);
+    setConnStatus(null);
     const res = saveServerUrl(serverDraft);
     if (!res.ok) {
       setError(res.error || 'Invalid server URL.');
       return;
     }
     setServerSavedMsg(
-      serverDraft.trim()
-        ? 'Server URL saved. Tap "Test Server Connection" or sign in now.'
-        : 'Reset to default same-origin server URL.',
+      serverDraft.trim() ? 'Server URL saved. Testing connection...' : 'Reset to default server URL. Testing...',
     );
+    setCheckingConn(true);
+    try {
+      const status = await checkConnection();
+      setConnStatus(status);
+      setServerSavedMsg(null);
+    } finally {
+      setCheckingConn(false);
+    }
   };
 
   return (
@@ -300,7 +309,8 @@ export const AuthModal: React.FC = () => {
               <div className="flex gap-2">
                 <input
                   id="auth-server-url"
-                  type="url"
+                  type="text"
+                  inputMode="url"
                   value={serverDraft}
                   onChange={(e) => setServerDraft(e.target.value)}
                   placeholder="https://your-lifesync-server.com"
@@ -308,10 +318,11 @@ export const AuthModal: React.FC = () => {
                 />
                 <button
                   type="button"
-                  onClick={handleSaveServerUrl}
-                  className="px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold shrink-0"
+                  disabled={checkingConn}
+                  onClick={() => void handleSaveServerUrl()}
+                  className="px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold shrink-0 disabled:opacity-60"
                 >
-                  Save
+                  Save &amp; Test
                 </button>
               </div>
               {serverSavedMsg && (

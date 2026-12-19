@@ -19,8 +19,34 @@ import type {
   SmartAlarm,
   UnscheduledOverflowTask,
 } from '../types/lifesync.ts';
-import { apiRequest } from '../utils/apiClient.ts';
+import { apiRequest, SERVER_URL_CHANGED_EVENT } from '../utils/apiClient.ts';
 import { getDhakaDateStr } from '../utils/dhakaTime.ts';
+
+const OFFLINE_STORE_KEY = 'lifesync_offline_store_v1';
+
+function readOfflineStore(): LifeSyncStore | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    const raw = window.localStorage.getItem(OFFLINE_STORE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as LifeSyncStore;
+    if (parsed && Array.isArray(parsed.shifts) && parsed.settings) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writeOfflineStore(next: LifeSyncStore): void {
+  try {
+    if (typeof window === 'undefined') return;
+    window.localStorage.setItem(OFFLINE_STORE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 export interface ShiftActivationResponse {
   requiresConfirmation: boolean;
@@ -42,6 +68,11 @@ interface LifeSyncContextValue {
   store: LifeSyncStore;
   loading: boolean;
   error: string | null;
+  connectionMode: 'server' | 'local';
+  needsServerConfig: boolean;
+  serverNoticeDismissed: boolean;
+  dismissServerNotice: () => void;
+  retryConnection: () => Promise<{ ok: boolean; error?: string; isHtmlResponse?: boolean }>;
   activeModule: ModuleId;
   setActiveModule: (m: ModuleId) => void;
   now: Date;
@@ -105,74 +136,112 @@ interface LifeSyncContextValue {
 const LifeSyncContext = createContext<LifeSyncContextValue | null>(null);
 
 export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [store, setStore] = useState<LifeSyncStore>(() => createBaseStore());
+  const [store, setStore] = useState<LifeSyncStore>(() => readOfflineStore() ?? createBaseStore());
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [connectionMode, setConnectionMode] = useState<'server' | 'local'>('server');
+  const [needsServerConfig, setNeedsServerConfig] = useState(false);
+  const [serverNoticeDismissed, setServerNoticeDismissed] = useState(false);
   const [activeModule, setActiveModule] = useState<ModuleId>('dashboard');
   const [now, setNow] = useState<Date>(() => new Date());
   const [activeRingingAlarm, setActiveRingingAlarm] = useState<SmartAlarm | null>(null);
   const storeRef = useRef(store);
   storeRef.current = store;
+  const connectionModeRef = useRef(connectionMode);
+  connectionModeRef.current = connectionMode;
 
   useEffect(() => {
     const isDark = store.settings.theme === 'dark';
     document.documentElement.classList.toggle('dark', isDark);
   }, [store.settings.theme]);
 
+  const loadFromServer = useCallback(async () => {
+    try {
+      const res = await apiRequest<LifeSyncStore>('/api/store');
+      if (!res.ok || !res.data) {
+        if (res.isHtmlResponse) {
+          setNeedsServerConfig(true);
+          setConnectionMode('local');
+          setError(null);
+          const cached = readOfflineStore();
+          if (cached) setStore(cached);
+          return { ok: false, error: res.error, isHtmlResponse: true };
+        }
+        setError(res.error || 'Failed to load workspace from backend database');
+        return { ok: false, error: res.error, isHtmlResponse: false };
+      }
+
+      let data = res.data;
+      setConnectionMode('server');
+      setNeedsServerConfig(false);
+      setServerNoticeDismissed(false);
+      setError(null);
+
+      // Autonomous shift detection & routine activation on startup (effective-date rule)
+      const evalState = evaluateAutonomousRoutineState(data, new Date());
+      if (
+        evalState.needsAutonomousSync &&
+        !evalState.hasUnconfirmedShiftConflict &&
+        data.settings.autoScheduleEnabled !== false
+      ) {
+        const syncRes = await apiRequest<{ store?: LifeSyncStore }>('/api/autonomous/sync', {
+          method: 'POST',
+          body: JSON.stringify({ triggerReason: 'startup_auto_sync' }),
+        });
+        if (syncRes.ok && syncRes.data?.store) {
+          data = syncRes.data.store;
+        }
+      }
+
+      setStore(data);
+      writeOfflineStore(data);
+      return { ok: true };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Database connection error';
+      setError(msg);
+      return { ok: false, error: msg, isHtmlResponse: false };
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
   // Single Source of Truth + Automatic Effective-Date Shift Detection on Startup
   useEffect(() => {
-    let mounted = true;
-    (async () => {
-      try {
-        const res = await apiRequest<LifeSyncStore>('/api/store');
-        if (!res.ok || !res.data) {
-          throw new Error(res.error || 'Failed to load workspace from backend database');
-        }
-        let data = res.data;
+    void loadFromServer();
+  }, [loadFromServer]);
 
-        // Autonomous shift detection & routine activation on startup (effective-date rule)
-        const evalState = evaluateAutonomousRoutineState(data, new Date());
-        if (
-          evalState.needsAutonomousSync &&
-          !evalState.hasUnconfirmedShiftConflict &&
-          data.settings.autoScheduleEnabled !== false
-        ) {
-          const syncRes = await apiRequest<{ store?: LifeSyncStore }>('/api/autonomous/sync', {
-            method: 'POST',
-            body: JSON.stringify({ triggerReason: 'startup_auto_sync' }),
-          });
-          if (syncRes.ok && syncRes.data?.store) {
-            data = syncRes.data.store;
-          }
-        }
-
-        if (mounted) {
-          setStore(data);
-        }
-      } catch (err) {
-        if (mounted) {
-          setError(err instanceof Error ? err.message : 'Database connection error');
-        }
-      } finally {
-        if (mounted) setLoading(false);
-      }
-    })();
-    return () => {
-      mounted = false;
+  // Automatically reconnect when user saves a new live Server URL
+  useEffect(() => {
+    const onUrlChanged = () => {
+      setLoading(true);
+      setServerNoticeDismissed(false);
+      void loadFromServer();
     };
-  }, []);
+    window.addEventListener(SERVER_URL_CHANGED_EVENT, onUrlChanged);
+    return () => window.removeEventListener(SERVER_URL_CHANGED_EVENT, onUrlChanged);
+  }, [loadFromServer]);
 
   const persistStore = useCallback(async (next: LifeSyncStore) => {
     setStore(next);
+    writeOfflineStore(next);
+    if (connectionModeRef.current === 'local') {
+      return;
+    }
     const res = await apiRequest<LifeSyncStore>('/api/store/sync', {
       method: 'PUT',
       body: JSON.stringify(next),
     });
     if (!res.ok || !res.data) {
+      if (res.isHtmlResponse) {
+        setNeedsServerConfig(true);
+        setConnectionMode('local');
+        return;
+      }
       setError(res.error || 'Failed to persist changes to database');
       return;
     }
     setStore(res.data);
+    writeOfflineStore(res.data);
   }, []);
 
   const updateStore = useCallback(
@@ -184,6 +253,9 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   );
 
   const syncAutonomousRoutine = useCallback(async (forceIfConfirmed = false) => {
+    if (connectionModeRef.current === 'local') {
+      return;
+    }
     setError(null);
     const res = await apiRequest<{ store?: LifeSyncStore }>('/api/autonomous/sync', {
       method: 'POST',
@@ -193,11 +265,17 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }),
     });
     if (!res.ok) {
+      if (res.isHtmlResponse) {
+        setNeedsServerConfig(true);
+        setConnectionMode('local');
+        return;
+      }
       setError(res.error || 'Failed to sync autonomous routine');
       return;
     }
     if (res.data?.store) {
       setStore(res.data.store);
+      writeOfflineStore(res.data.store);
     }
   }, []);
 
@@ -550,6 +628,11 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         store,
         loading,
         error,
+        connectionMode,
+        needsServerConfig,
+        serverNoticeDismissed,
+        dismissServerNotice: () => setServerNoticeDismissed(true),
+        retryConnection: loadFromServer,
         activeModule,
         setActiveModule,
         now,

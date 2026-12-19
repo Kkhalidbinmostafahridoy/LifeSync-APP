@@ -1,4 +1,5 @@
 const SERVER_URL_STORAGE_KEY = 'lifesync_server_url';
+export const SERVER_URL_CHANGED_EVENT = 'lifesync:server-url-changed';
 
 export interface ApiRequestOptions extends Omit<RequestInit, 'headers'> {
   headers?: Record<string, string>;
@@ -9,9 +10,12 @@ export interface ApiRequestOptions extends Omit<RequestInit, 'headers'> {
 export function normalizeServerOrigin(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
+  const candidate = trimmed.includes('://') ? trimmed : `https://${trimmed}`;
   try {
-    const parsed = new URL(trimmed);
+    const parsed = new URL(candidate);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || (!host.includes('.') && host !== 'localhost' && host !== '127.0.0.1')) return null;
     return parsed.origin;
   } catch {
     return null;
@@ -32,7 +36,10 @@ export function setApiBaseUrl(raw: string): { ok: boolean; value: string; error?
   const trimmed = raw.trim();
   if (!trimmed) {
     try {
-      if (typeof window !== 'undefined') window.localStorage.removeItem(SERVER_URL_STORAGE_KEY);
+      if (typeof window !== 'undefined') {
+        window.localStorage.removeItem(SERVER_URL_STORAGE_KEY);
+        window.dispatchEvent(new CustomEvent(SERVER_URL_CHANGED_EVENT, { detail: '' }));
+      }
     } catch {
       // ignore storage errors
     }
@@ -43,11 +50,14 @@ export function setApiBaseUrl(raw: string): { ok: boolean; value: string; error?
     return {
       ok: false,
       value: '',
-      error: 'Enter a valid server URL starting with https:// or http:// (no extra path needed).',
+      error: 'Enter a valid server URL like https://your-lifesync-server.com.',
     };
   }
   try {
-    if (typeof window !== 'undefined') window.localStorage.setItem(SERVER_URL_STORAGE_KEY, normalized);
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(SERVER_URL_STORAGE_KEY, normalized);
+      window.dispatchEvent(new CustomEvent(SERVER_URL_CHANGED_EVENT, { detail: normalized }));
+    }
   } catch {
     return { ok: false, value: '', error: 'Could not save server URL on this device.' };
   }
@@ -131,7 +141,7 @@ export async function apiRequest<T = unknown>(
         status: res.status,
         isHtmlResponse: true,
         error:
-          'This installed app is not connected to a live LifeSync server yet (received a web page instead of API data). Tap "Configure Server URL" below and enter your live LifeSync HTTPS URL, or open the Shared App URL in your browser.',
+          'No live LifeSync server responded at this address (received a web page instead of API data). Enter your live HTTPS server URL to sync and sign in.',
       };
     }
 

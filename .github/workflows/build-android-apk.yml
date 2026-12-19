@@ -70,7 +70,7 @@ jobs:
               };
               console.log('Configured Capacitor server URL:', cfg.server.url);
             } else {
-              console.warn('No SERVER_URL provided — building standalone offline APK bundle.');
+              console.log('::warning::No SERVER_URL set. Building APK in on-device mode — set repository variable LIFESYNC_SERVER_URL or pass server_url input for live server sync.');
             }
             fs.writeFileSync('capacitor.config.json', JSON.stringify(cfg, null, 2));
           "

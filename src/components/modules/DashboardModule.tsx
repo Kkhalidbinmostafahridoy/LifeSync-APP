@@ -26,6 +26,7 @@ import {
   getCurrentAndNextActivities,
   type ShiftActivationImpact,
 } from '../../services/plannerEngine.ts';
+import { evaluateShiftAndTimeManagement } from '../../services/shiftScheduler.ts';
 import {
   formatDhakaClock,
   formatDhakaLongDate,
@@ -91,12 +92,26 @@ export const DashboardModule: React.FC = () => {
     setSelectedShiftId(assignedShift.id);
   }, [assignedShift.id]);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [showCorrectModal, setShowCorrectModal] = useState(false);
   const [pendingShiftConfirm, setPendingShiftConfirm] = useState<{
     shiftId: string;
     shiftName: string;
     impact: ShiftActivationImpact;
   } | null>(null);
+
+  // Authoritative live Shift Detection, Check-In Gate & Automatic Time Management state
+  const shiftState = useMemo(
+    () => evaluateShiftAndTimeManagement(store, now, selectedShiftId),
+    [store, now, selectedShiftId],
+  );
+  const recentAttendanceHistory = useMemo(
+    () =>
+      [...store.attendanceRecords]
+        .sort((a, b) => b.date.localeCompare(a.date))
+        .slice(0, 7),
+    [store.attendanceRecords],
+  );
 
   // Check active overnight shift from yesterday if today has no record yet
   const openOvernightRecord = store.attendanceRecords.find(
@@ -247,18 +262,30 @@ export const DashboardModule: React.FC = () => {
   const latestPcEvent = store.pcEvents[0];
 
   const handleCheckIn = async () => {
+    setActionError(null);
+    if (!shiftState.canCheckIn) {
+      setActionError(
+        shiftState.checkInDisabledReason || 'Check-in is locked until your assigned shift starts.',
+      );
+      return;
+    }
     setBusyAction('checkin');
     try {
       await checkIn(selectedShiftId);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Check-in failed');
     } finally {
       setBusyAction(null);
     }
   };
 
   const handleCheckOut = async () => {
+    setActionError(null);
     setBusyAction('checkout');
     try {
       await checkOut();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Check-out failed');
     } finally {
       setBusyAction(null);
     }
@@ -363,7 +390,7 @@ export const DashboardModule: React.FC = () => {
                   Review Records
                 </button>
               )}
-              {al.actionTarget === 'checkin' && !isCheckedIn && (
+              {al.actionTarget === 'checkin' && shiftState.canCheckIn && (
                 <button
                   type="button"
                   onClick={handleCheckIn}
@@ -569,17 +596,26 @@ export const DashboardModule: React.FC = () => {
           <div className="flex flex-wrap items-center gap-3">
             <button
               type="button"
-              disabled={isCheckedIn || busyAction !== null}
+              disabled={!shiftState.canCheckIn || busyAction !== null}
+              title={shiftState.checkInDisabledReason ?? 'Check in for your active shift'}
               onClick={handleCheckIn}
               className="inline-flex items-center justify-center gap-2 px-6 py-3 rounded-lg font-semibold text-sm bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
             >
               <LogIn className="w-4 h-4" />
-              <span>{isCheckedIn ? 'CHECKED IN' : 'CHECK IN'}</span>
+              <span>
+                {isCheckedIn
+                  ? 'CHECKED IN'
+                  : shiftState.shiftStatus === 'before_shift'
+                    ? `LOCKED (${shiftState.countdownToStartFormatted})`
+                    : shiftState.shiftStatus === 'completed'
+                      ? 'COMPLETED'
+                      : 'CHECK IN'}
+              </span>
             </button>
 
             <button
               type="button"
-              disabled={!isCheckedIn || isCheckedOut || busyAction !== null}
+              disabled={!shiftState.canCheckOut || busyAction !== null}
               onClick={handleCheckOut}
               className="inline-flex items-center justify-center gap-2 px-6 py-3 rounded-lg font-semibold text-sm bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-slate-200 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
             >
@@ -620,6 +656,58 @@ export const DashboardModule: React.FC = () => {
             >
               Manual Correction
             </button>
+          </div>
+        </div>
+
+        {/* Inline Server Validation Error */}
+        {actionError && (
+          <div className="p-3 rounded-lg border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/30 text-xs text-rose-800 dark:text-rose-200 flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>{actionError}</span>
+          </div>
+        )}
+
+        {/* Automatic Time Management & Next Shift Countdown Strip */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 text-xs">
+          <div>
+            <p className="text-slate-500 dark:text-slate-400">Shift Lifecycle Status</p>
+            <p className="font-semibold text-slate-900 dark:text-white mt-0.5">
+              {shiftState.shiftStatusLabel}
+            </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+              {shiftState.checkInDisabledReason ?? 'Shift start reached — check-in button is active.'}
+            </p>
+          </div>
+          <div>
+            <p className="text-slate-500 dark:text-slate-400">Automatic Time Management</p>
+            <p
+              className={`font-semibold mt-0.5 ${
+                shiftState.timeManagement.isActive
+                  ? 'text-emerald-700 dark:text-emerald-400'
+                  : 'text-amber-700 dark:text-amber-400'
+              }`}
+            >
+              {shiftState.timeManagement.label}
+              {shiftState.timeManagement.sinceIso
+                ? ` · ${shiftState.timeManagement.elapsedFormatted}`
+                : ''}
+            </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+              {shiftState.timeManagement.reason}
+            </p>
+          </div>
+          <div>
+            <p className="text-slate-500 dark:text-slate-400">
+              {shiftState.shiftStatus === 'before_shift' ? 'Countdown to Shift Start' : 'Next Shift Countdown'}
+            </p>
+            <p className="font-mono font-bold text-base tabular-nums text-blue-700 dark:text-blue-400 mt-0.5">
+              {shiftState.nextShiftWindow ? shiftState.countdownToNextFormatted : '—'}
+            </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+              {shiftState.nextShiftWindow
+                ? `${shiftState.nextShiftWindow.shift.name} · ${shiftState.nextShiftWindow.date} at ${formatHHMM12h(shiftState.nextShiftWindow.shift.startTime)}`
+                : 'No upcoming shift scheduled'}
+            </p>
           </div>
         </div>
 
@@ -885,6 +973,79 @@ export const DashboardModule: React.FC = () => {
             </div>
           </div>
         </div>
+      </section>
+
+      {/* Recent Attendance History */}
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+        <div className="flex items-center justify-between mb-3">
+          <div>
+            <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+              Recent Attendance History
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Latest records in Asia/Dhaka timezone (protected audit history)
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActiveModule('reports')}
+            className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap"
+          >
+            <span>Daily / Weekly / Monthly Reports</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+        {recentAttendanceHistory.length === 0 ? (
+          <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+            No attendance records recorded yet. Check in when your shift starts to begin tracking.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs text-left">
+              <thead className="text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                <tr>
+                  <th className="py-2 pr-3">Date</th>
+                  <th className="py-2 pr-3">Shift</th>
+                  <th className="py-2 pr-3">Check In</th>
+                  <th className="py-2 pr-3">Check Out</th>
+                  <th className="py-2 pr-3">Status</th>
+                  <th className="py-2 pr-3 text-right">Late / Early</th>
+                  <th className="py-2 pr-3 text-right">Worked</th>
+                  <th className="py-2 text-right">OT</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {recentAttendanceHistory.map((rec) => {
+                  const recShift = store.shifts.find((s) => s.id === rec.shiftId);
+                  return (
+                    <tr key={rec.id}>
+                      <td className="py-2.5 pr-3 font-mono tabular-nums whitespace-nowrap">{rec.date}</td>
+                      <td className="py-2.5 pr-3 whitespace-nowrap">{recShift?.name ?? rec.shiftId}</td>
+                      <td className="py-2.5 pr-3 font-mono tabular-nums whitespace-nowrap">
+                        {formatIsoToDhaka12h(rec.checkInIso)}
+                      </td>
+                      <td className="py-2.5 pr-3 font-mono tabular-nums whitespace-nowrap">
+                        {formatIsoToDhaka12h(rec.checkOutIso)}
+                      </td>
+                      <td className="py-2.5 pr-3 whitespace-nowrap">
+                        <StatusLabel status={rec.status} />
+                      </td>
+                      <td className="py-2.5 pr-3 font-mono tabular-nums text-right whitespace-nowrap">
+                        {rec.lateMinutes}m / {rec.earlyDepartureMinutes}m
+                      </td>
+                      <td className="py-2.5 pr-3 font-mono tabular-nums text-right whitespace-nowrap">
+                        {formatDuration(rec.netWorkingMinutes)}
+                      </td>
+                      <td className="py-2.5 font-mono tabular-nums text-right whitespace-nowrap">
+                        +{formatDuration(rec.overtimeMinutes)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
       </section>
 
       {showCorrectModal && (

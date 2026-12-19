@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { AlertTriangle, CalendarPlus, Check, Clock, Play, Plus, Square, Target, Trash2 } from 'lucide-react';
 import { useLifeSync } from '../../context/LifeSyncContext.tsx';
 import { validateSlotAgainstProtectedBlocks } from '../../services/plannerEngine.ts';
+import { evaluateShiftAndTimeManagement } from '../../services/shiftScheduler.ts';
 import type {
   FocusSession,
   GoalMilestone,
@@ -65,6 +66,7 @@ export const TimeAndTasksModule: React.FC<{ mode: 'time' | 'tasks' }> = ({ mode 
     [store.taskCategories],
   );
 
+  const shiftState = useMemo(() => evaluateShiftAndTimeManagement(store, now), [store, now]);
   const runningFocus = store.focusSessions.find((f) => f.status === 'running');
   const runningElapsedMin = runningFocus
     ? Math.max(0, minutesBetweenIso(runningFocus.startedAtIso, now.toISOString()))
@@ -110,7 +112,7 @@ export const TimeAndTasksModule: React.FC<{ mode: 'time' | 'tasks' }> = ({ mode 
 
   const startFocusSession = (e: React.FormEvent) => {
     e.preventDefault();
-    if (runningFocus) return;
+    if (runningFocus || shiftState.isOnDuty) return;
     const linkedTask = store.tasks.find((t) => t.id === focusTaskId);
     const resolvedTitle = focusTitle.trim() || linkedTask?.title || 'Deep Work Session';
     const resolvedCatId = linkedTask?.categoryId || focusCategoryId;
@@ -354,7 +356,19 @@ export const TimeAndTasksModule: React.FC<{ mode: 'time' | 'tasks' }> = ({ mode 
             )}
           </div>
 
-          {runningFocus ? (
+          {shiftState.isOnDuty ? (
+            <div className="p-4 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-3">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-semibold">
+                  Time Management Paused — Active Office Duty ({shiftState.currentShift.name})
+                </p>
+                <p className="mt-0.5 opacity-90">
+                  Personal time tracking cannot run while you are checked in at the office. It will automatically reactivate the moment you check out.
+                </p>
+              </div>
+            </div>
+          ) : runningFocus ? (
             <div className="p-4 rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
                 <p className="text-sm font-semibold text-slate-900 dark:text-white">

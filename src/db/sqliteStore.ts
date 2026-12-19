@@ -415,6 +415,24 @@ export class RelationalStore {
         expires_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id);
+
+      CREATE TABLE IF NOT EXISTS time_management_sessions (
+        id TEXT PRIMARY KEY,
+        mode TEXT NOT NULL,
+        status TEXT NOT NULL,
+        attendance_id TEXT,
+        next_shift_name TEXT,
+        next_shift_start_iso TEXT,
+        started_at TEXT NOT NULL,
+        ended_at TEXT,
+        duration_minutes INTEGER NOT NULL DEFAULT 0,
+        trigger_reason TEXT NOT NULL DEFAULT 'auto',
+        notes TEXT NOT NULL DEFAULT ''
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS ux_tm_single_active
+        ON time_management_sessions(status) WHERE status = 'active';
+      CREATE INDEX IF NOT EXISTS idx_tm_started_at
+        ON time_management_sessions(started_at DESC);
     `);
 
     const cols = this.db.prepare('PRAGMA table_info(generated_daily_schedules)').all() as Array<{ name: string }>;
@@ -464,6 +482,159 @@ export class RelationalStore {
 
   public deleteSession(tokenHash: string) {
     this.db.prepare(`DELETE FROM user_sessions WHERE token_hash = ?`).run(tokenHash);
+  }
+
+  public getActiveTimeManagementSession(): {
+    id: string;
+    mode: string;
+    status: string;
+    attendanceId: string | null;
+    nextShiftName: string | null;
+    nextShiftStartIso: string | null;
+    startedAt: string;
+    endedAt: string | null;
+    durationMinutes: number;
+    triggerReason: string;
+    notes: string;
+  } | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, mode, status, attendance_id, next_shift_name, next_shift_start_iso,
+                started_at, ended_at, duration_minutes, trigger_reason, notes
+           FROM time_management_sessions
+          WHERE status = 'active'
+          ORDER BY started_at DESC
+          LIMIT 1`,
+      )
+      .get() as
+      | {
+          id: string;
+          mode: string;
+          status: string;
+          attendance_id: string | null;
+          next_shift_name: string | null;
+          next_shift_start_iso: string | null;
+          started_at: string;
+          ended_at: string | null;
+          duration_minutes: number;
+          trigger_reason: string;
+          notes: string;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      id: row.id,
+      mode: row.mode,
+      status: row.status,
+      attendanceId: row.attendance_id,
+      nextShiftName: row.next_shift_name,
+      nextShiftStartIso: row.next_shift_start_iso,
+      startedAt: row.started_at,
+      endedAt: row.ended_at,
+      durationMinutes: row.duration_minutes,
+      triggerReason: row.trigger_reason,
+      notes: row.notes,
+    };
+  }
+
+  public pauseActiveTimeManagement(nowIso: string, note = 'Paused automatically on office check-in') {
+    const active = this.getActiveTimeManagementSession();
+    if (!active) return null;
+    const durationMinutes = Math.max(
+      0,
+      Math.round((new Date(nowIso).getTime() - new Date(active.startedAt).getTime()) / 60000),
+    );
+    const mergedNotes = active.notes ? `${active.notes} | ${note}` : note;
+    this.db
+      .prepare(
+        `UPDATE time_management_sessions
+            SET status = 'paused', ended_at = ?, duration_minutes = ?, notes = ?
+          WHERE id = ?`,
+      )
+      .run(nowIso, durationMinutes, mergedNotes, active.id);
+    return { ...active, status: 'paused', endedAt: nowIso, durationMinutes, notes: mergedNotes };
+  }
+
+  public startTimeManagementSession(params: {
+    id: string;
+    mode: 'pre_shift' | 'post_shift' | 'off_day';
+    attendanceId?: string | null;
+    nextShiftName?: string | null;
+    nextShiftStartIso?: string | null;
+    startedAt: string;
+    triggerReason: string;
+    notes?: string;
+  }) {
+    const active = this.getActiveTimeManagementSession();
+    if (active) {
+      const dur = Math.max(
+        0,
+        Math.round((new Date(params.startedAt).getTime() - new Date(active.startedAt).getTime()) / 60000),
+      );
+      this.db
+        .prepare(
+          `UPDATE time_management_sessions
+              SET status = 'completed', ended_at = ?, duration_minutes = ?
+            WHERE id = ?`,
+        )
+        .run(params.startedAt, dur, active.id);
+    }
+    this.db
+      .prepare(
+        `INSERT INTO time_management_sessions
+           (id, mode, status, attendance_id, next_shift_name, next_shift_start_iso,
+            started_at, ended_at, duration_minutes, trigger_reason, notes)
+         VALUES (?, ?, 'active', ?, ?, ?, ?, NULL, 0, ?, ?)`,
+      )
+      .run(
+        params.id,
+        params.mode,
+        params.attendanceId ?? null,
+        params.nextShiftName ?? null,
+        params.nextShiftStartIso ?? null,
+        params.startedAt,
+        params.triggerReason,
+        params.notes ?? '',
+      );
+    return this.getActiveTimeManagementSession();
+  }
+
+  public listTimeManagementSessions(limit = 30) {
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT id, mode, status, attendance_id, next_shift_name, next_shift_start_iso,
+                started_at, ended_at, duration_minutes, trigger_reason, notes
+           FROM time_management_sessions
+          ORDER BY started_at DESC
+          LIMIT ?`,
+      )
+      .all(safeLimit) as Array<{
+      id: string;
+      mode: string;
+      status: string;
+      attendance_id: string | null;
+      next_shift_name: string | null;
+      next_shift_start_iso: string | null;
+      started_at: string;
+      ended_at: string | null;
+      duration_minutes: number;
+      trigger_reason: string;
+      notes: string;
+    }>;
+    return rows.map((row) => ({
+      id: row.id,
+      mode: row.mode,
+      status: row.status,
+      attendanceId: row.attendance_id,
+      nextShiftName: row.next_shift_name,
+      nextShiftStartIso: row.next_shift_start_iso,
+      startedAt: row.started_at,
+      endedAt: row.ended_at,
+      durationMinutes: row.duration_minutes,
+      triggerReason: row.trigger_reason,
+      notes: row.notes,
+    }));
   }
 
   private migrateLegacyJsonIfNeeded(legacyJsonPath: string) {

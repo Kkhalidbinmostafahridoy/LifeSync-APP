@@ -26,6 +26,9 @@ import {
   queueOrSendNotification,
   processOfflineNotificationQueue,
 } from './src/services/notificationEngine.ts';
+import {
+  evaluateShiftAndTimeManagement,
+} from './src/services/shiftScheduler.ts';
 import { createBaseStore, createDefaultRoutineTemplates, createDemoSeededStore } from './src/services/seedData.ts';
 import type {
   AttendanceCorrection,
@@ -37,7 +40,12 @@ import type {
   RoutineException,
   ShiftRoutineTemplate,
 } from './src/types/lifesync.ts';
-import { addDaysToDateStr, getDhakaDateStr, minutesBetweenIso } from './src/utils/dhakaTime.ts';
+import {
+  addDaysToDateStr,
+  formatIsoToDhaka12h,
+  getDhakaDateStr,
+  minutesBetweenIso,
+} from './src/utils/dhakaTime.ts';
 
 const PORT = 3000;
 const FASTAPI_UPSTREAM = process.env.LIFESYNC_FASTAPI_URL || ''; // e.g. http://127.0.0.1:8000 on Windows PostgreSQL mode
@@ -387,18 +395,124 @@ async function startServer() {
     res.json(store);
   });
 
-  // Transactional Check-In
+  // Live server-authoritative Shift Detection, Check-In Gate & Automatic Time Management status
+  app.get('/api/shift-status', (_req, res) => {
+    const store = relationalStore.readStore();
+    const state = evaluateShiftAndTimeManagement(store, new Date());
+    const activeTm = relationalStore.getActiveTimeManagementSession();
+    res.json({
+      ...state,
+      timezone: 'Asia/Dhaka',
+      timeManagementSession: activeTm,
+    });
+  });
+
+  // Automatic Time Management session history
+  app.get('/api/time-management', (req, res) => {
+    const limit = Number(req.query.limit) || 30;
+    const store = relationalStore.readStore();
+    const state = evaluateShiftAndTimeManagement(store, new Date());
+    const active = relationalStore.getActiveTimeManagementSession();
+    const history = relationalStore.listTimeManagementSessions(limit);
+    res.json({
+      isActive: state.timeManagement.isActive,
+      mode: state.timeManagement.mode,
+      label: state.timeManagement.label,
+      isOnDuty: state.isOnDuty,
+      activeSession: active,
+      history,
+    });
+  });
+
+  // Aggregated Daily / Weekly / Monthly Attendance Reports (Asia/Dhaka)
+  app.get('/api/reports/attendance', (req, res) => {
+    const periodRaw = String(req.query.period ?? 'monthly').toLowerCase();
+    const period = periodRaw === 'daily' || periodRaw === 'weekly' ? periodRaw : 'monthly';
+    const refDate =
+      typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
+        ? req.query.date
+        : getDhakaDateStr();
+
+    const store = relationalStore.readStore();
+    let startDate = refDate;
+    let endDate = refDate;
+    if (period === 'weekly') {
+      startDate = addDaysToDateStr(refDate, -6);
+    } else if (period === 'monthly') {
+      startDate = `${refDate.slice(0, 7)}-01`;
+      const [y, m] = refDate.split('-').map(Number);
+      const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+      endDate = `${y}-${String(m).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+    }
+
+    const filtered = store.attendanceRecords
+      .filter((r) => r.date >= startDate && r.date <= endDate)
+      .sort((a, b) => b.date.localeCompare(a.date));
+
+    const summary = {
+      period,
+      startDate,
+      endDate,
+      timezone: 'Asia/Dhaka',
+      totalRecords: filtered.length,
+      daysPresent: filtered.filter((r) => r.status === 'present' || r.status === 'late').length,
+      lateDays: filtered.filter((r) => r.lateMinutes > 0 || r.status === 'late').length,
+      earlyDepartureDays: filtered.filter((r) => r.earlyDepartureMinutes > 0).length,
+      absentDays: filtered.filter((r) => r.status === 'absent').length,
+      leaveDays: filtered.filter((r) => r.status === 'leave').length,
+      totalLateMinutes: filtered.reduce((s, r) => s + (r.lateMinutes || 0), 0),
+      totalEarlyDepartureMinutes: filtered.reduce((s, r) => s + (r.earlyDepartureMinutes || 0), 0),
+      totalBreakMinutes: filtered.reduce((s, r) => s + (r.breakMinutes || 0), 0),
+      totalWorkingMinutes: filtered.reduce((s, r) => s + (r.netWorkingMinutes || 0), 0),
+      totalOvertimeMinutes: filtered.reduce((s, r) => s + (r.overtimeMinutes || 0), 0),
+      totalDeficitMinutes: filtered.reduce((s, r) => s + (r.deficitMinutes || 0), 0),
+    };
+
+    res.json({ summary, records: filtered });
+  });
+
+  // Transactional Check-In (server-side shift-start gate + duplicate lock + pause Time Management)
   app.post('/api/attendance/checkin', (req, res) => {
     const store = relationalStore.readStore();
-    const nowIso = new Date().toISOString();
-    const dateStr = typeof req.body?.date === 'string' ? req.body.date : getDhakaDateStr();
+    const now = new Date();
+    const nowIso = now.toISOString();
     const requestedShiftId = typeof req.body?.shiftId === 'string' ? req.body.shiftId : undefined;
-    const notes = typeof req.body?.notes === 'string' ? req.body.notes : '';
+    const notes = typeof req.body?.notes === 'string' ? req.body.notes.slice(0, 500) : '';
+
+    // 1. Block duplicate open check-in across ALL dates (including overnight shift from yesterday)
+    const openRecord = store.attendanceRecords.find((r) => r.checkInIso && !r.checkOutIso);
+    if (openRecord) {
+      res.status(409).json({
+        error: `Duplicate check-in blocked: Already checked in since ${formatIsoToDhaka12h(openRecord.checkInIso)} (${openRecord.date}). Please check out first.`,
+      });
+      return;
+    }
+
+    // 2. Authoritative server-side shift detection & start-time gate
+    const shiftState = evaluateShiftAndTimeManagement(store, now, requestedShiftId);
+    const dateStr =
+      typeof req.body?.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.date)
+        ? req.body.date
+        : shiftState.currentShiftDate;
 
     const existing = store.attendanceRecords.find((r) => r.date === dateStr);
     if (existing && existing.checkInIso) {
       res.status(409).json({
         error: `Duplicate check-in blocked: Already checked in on ${dateStr}. Use Manual Correction if an adjustment is needed.`,
+      });
+      return;
+    }
+
+    // Strictly block check-in before assigned shift start time (Rule 1 & Rule 9)
+    if (!shiftState.canCheckIn) {
+      const statusCode = shiftState.shiftStatus === 'before_shift' ? 403 : 400;
+      res.status(statusCode).json({
+        error:
+          shiftState.checkInDisabledReason ||
+          'Check-in is not allowed outside the active assigned shift window.',
+        shiftStatus: shiftState.shiftStatus,
+        scheduledStartIso: shiftState.scheduledStartIso,
+        secondsUntilShiftStart: shiftState.secondsUntilShiftStart,
       });
       return;
     }
@@ -412,12 +526,10 @@ async function startServer() {
     );
 
     const shift = requestedShiftId
-      ? store.shifts.find((s) => s.id === requestedShiftId) ??
-        resolveShiftForDate(dateStr, store.shifts, store.shiftAssignments, store.settings.defaultShiftId)
+      ? store.shifts.find((s) => s.id === requestedShiftId) ?? shiftState.currentShift
       : specialWorkDay
-        ? store.shifts.find((s) => s.id === specialWorkDay.shiftId) ??
-          resolveShiftForDate(dateStr, store.shifts, store.shiftAssignments, store.settings.defaultShiftId)
-        : resolveShiftForDate(dateStr, store.shifts, store.shiftAssignments, store.settings.defaultShiftId);
+        ? store.shifts.find((s) => s.id === specialWorkDay.shiftId) ?? shiftState.currentShift
+        : shiftState.currentShift;
 
     const existingAssign = store.shiftAssignments.find((a) => a.date === dateStr);
     if (existingAssign) {
@@ -447,6 +559,7 @@ async function startServer() {
       breakRecords: dayBreaks,
       overtimePolicy: store.settings.overtimePolicy,
       isSpecialWorkDay,
+      nowIso,
     });
 
     const record: AttendanceRecord = existing
@@ -479,24 +592,52 @@ async function startServer() {
       store.attendanceRecords[idx] = record;
     }
 
+    // Rule 4: Automatically stop any running personal Focus/Time Management sessions on Check-In!
+    let stoppedFocusCount = 0;
+    for (const fs of store.focusSessions) {
+      if (fs.status === 'running') {
+        fs.status = 'completed';
+        fs.endedAtIso = nowIso;
+        fs.durationMinutes = Math.max(1, minutesBetweenIso(fs.startedAtIso, nowIso));
+        stoppedFocusCount++;
+      }
+    }
+
+    // Pause active time_management_sessions row in SQLite
+    const pausedTm = relationalStore.pauseActiveTimeManagement(
+      nowIso,
+      `Paused automatically on ${shift.name} check-in at ${formatIsoToDhaka12h(nowIso)} Asia/Dhaka`,
+    );
+
     appendLog(
       store,
       'CHECK_IN',
       'attendance',
-      `Checked in for ${shift.name} on ${dateStr}${metrics.lateMinutes > 0 ? ` (${metrics.lateMinutes}m late)` : ' (On time)'}`,
+      `Checked in for ${shift.name} on ${dateStr}${metrics.lateMinutes > 0 ? ` (${metrics.lateMinutes}m late)` : ' (On time)'}. Time Management paused automatically${stoppedFocusCount > 0 ? ` (${stoppedFocusCount} active focus session stopped)` : ''}.`,
       record.id,
     );
 
     relationalStore.writeStore(store);
-    res.json({ record, store: relationalStore.readStore() });
+    const updatedStore = relationalStore.readStore();
+    const updatedShiftState = evaluateShiftAndTimeManagement(updatedStore, now);
+    res.json({
+      record,
+      shiftState: updatedShiftState,
+      timeManagement: pausedTm,
+      store: updatedStore,
+    });
   });
 
-  // Transactional Check-Out + Commute Start
+  // Transactional Check-Out + Commute Start + Immediate Time Management Reactivation
   app.post('/api/attendance/checkout', (req, res) => {
     const store = relationalStore.readStore();
-    const nowIso = new Date().toISOString();
-    const dateStr = typeof req.body?.date === 'string' ? req.body.date : getDhakaDateStr();
-    const notes = typeof req.body?.notes === 'string' ? req.body.notes : '';
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const dateStr =
+      typeof req.body?.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.date)
+        ? req.body.date
+        : getDhakaDateStr(now);
+    const notes = typeof req.body?.notes === 'string' ? req.body.notes.slice(0, 500) : '';
 
     let record = store.attendanceRecords.find(
       (r) => r.date === dateStr && r.checkInIso && !r.checkOutIso,
@@ -546,6 +687,7 @@ async function startServer() {
       breakRecords: dayBreaks,
       overtimePolicy: store.settings.overtimePolicy,
       isSpecialWorkDay,
+      nowIso,
     });
 
     const updated: AttendanceRecord = {
@@ -560,7 +702,7 @@ async function startServer() {
     store.attendanceRecords[idx] = updated;
 
     const commuteMins = store.settings.commuteMinutes || 60;
-    const estArrivalIso = new Date(new Date(nowIso).getTime() + commuteMins * 60000).toISOString();
+    const estArrivalIso = new Date(now.getTime() + commuteMins * 60000).toISOString();
     for (const c of store.commuteRecords) {
       if (c.status === 'active') c.status = 'cancelled';
     }
@@ -576,16 +718,41 @@ async function startServer() {
     };
     store.commuteRecords.unshift(commute);
 
+    // Compute next shift immediately so Time Management links to it (Rule 5 & Rule 6)
+    const postState = evaluateShiftAndTimeManagement(store, now);
+    const nextShiftName = postState.nextShiftWindow?.shift.name ?? null;
+    const nextShiftStartIso = postState.nextShiftWindow?.scheduledStartIso ?? null;
+
+    const reactivatedTm = relationalStore.startTimeManagementSession({
+      id: `tm_${Date.now()}`,
+      mode: 'post_shift',
+      attendanceId: updated.id,
+      nextShiftName,
+      nextShiftStartIso,
+      startedAt: nowIso,
+      triggerReason: 'auto_checkout_reactivation',
+      notes: nextShiftName && nextShiftStartIso
+        ? `Tracking personal time until ${nextShiftName} (${formatIsoToDhaka12h(nextShiftStartIso)} Asia/Dhaka)`
+        : 'Tracking personal time after check-out',
+    });
+
     appendLog(
       store,
       'CHECK_OUT',
       'attendance',
-      `Checked out on ${record.date}. Net work: ${metrics.netWorkingMinutes}m. Commute countdown started (${commuteMins}m).`,
+      `Checked out on ${record.date}. Net: ${metrics.netWorkingMinutes}m, OT: ${metrics.overtimeMinutes}m, Early: ${metrics.earlyDepartureMinutes}m. Time Management reactivated immediately${nextShiftName ? ` until ${nextShiftName}` : ''}.`,
       updated.id,
     );
 
     relationalStore.writeStore(store);
-    res.json({ record: updated, commute, store: relationalStore.readStore() });
+    const updatedStore = relationalStore.readStore();
+    res.json({
+      record: updated,
+      commute,
+      shiftState: evaluateShiftAndTimeManagement(updatedStore, now),
+      timeManagement: reactivatedTm,
+      store: updatedStore,
+    });
   });
 
   // Confirm Daily Attendance Summary

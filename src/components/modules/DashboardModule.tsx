@@ -40,6 +40,7 @@ import {
   getDhakaParts,
   minutesBetweenIso,
 } from '../../utils/dhakaTime.ts';
+import { apiRequest, resolveApiUrl } from '../../utils/apiClient.ts';
 import { CorrectionModal } from '../CorrectionModal.tsx';
 import { ShiftConfirmDialog } from '../ShiftConfirmDialog.tsx';
 import { StatusLabel } from '../StatusLabel.tsx';
@@ -150,10 +151,9 @@ export const DashboardModule: React.FC = () => {
 
   useEffect(() => {
     let active = true;
-    fetch('/api/shift-governance/overview')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (active && data) setGovSnap(data as DashboardGovSnapshot);
+    apiRequest<DashboardGovSnapshot>('/api/shift-governance/overview')
+      .then((res) => {
+        if (active && res.ok && res.data) setGovSnap(res.data);
       })
       .catch(() => {
         // keep last snapshot
@@ -972,7 +972,7 @@ export const DashboardModule: React.FC = () => {
                     {formatIsoToDhaka12h(govSnap.latestReports.pdf.generatedAt)}
                   </span>
                   <a
-                    href={`/api/reports/download/${encodeURIComponent(govSnap.latestReports.pdf.id)}`}
+                    href={resolveApiUrl(`/api/reports/download/${encodeURIComponent(govSnap.latestReports.pdf.id)}`)}
                     className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-blue-700 dark:text-blue-300 hover:underline shrink-0"
                   >
                     <Download className="w-3 h-3" />
@@ -997,7 +997,7 @@ export const DashboardModule: React.FC = () => {
                     {formatIsoToDhaka12h(govSnap.latestReports.xlsx.generatedAt)}
                   </span>
                   <a
-                    href={`/api/reports/download/${encodeURIComponent(govSnap.latestReports.xlsx.id)}`}
+                    href={resolveApiUrl(`/api/reports/download/${encodeURIComponent(govSnap.latestReports.xlsx.id)}`)}
                     className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 hover:underline shrink-0"
                   >
                     <Download className="w-3 h-3" />

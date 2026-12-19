@@ -19,6 +19,7 @@ import type {
   SmartAlarm,
   UnscheduledOverflowTask,
 } from '../types/lifesync.ts';
+import { apiRequest } from '../utils/apiClient.ts';
 import { getDhakaDateStr } from '../utils/dhakaTime.ts';
 
 export interface ShiftActivationResponse {
@@ -123,9 +124,11 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     let mounted = true;
     (async () => {
       try {
-        const res = await fetch('/api/store');
-        if (!res.ok) throw new Error('Failed to load workspace from backend database');
-        let data = (await res.json()) as LifeSyncStore;
+        const res = await apiRequest<LifeSyncStore>('/api/store');
+        if (!res.ok || !res.data) {
+          throw new Error(res.error || 'Failed to load workspace from backend database');
+        }
+        let data = res.data;
 
         // Autonomous shift detection & routine activation on startup (effective-date rule)
         const evalState = evaluateAutonomousRoutineState(data, new Date());
@@ -134,16 +137,12 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           !evalState.hasUnconfirmedShiftConflict &&
           data.settings.autoScheduleEnabled !== false
         ) {
-          const syncRes = await fetch('/api/autonomous/sync', {
+          const syncRes = await apiRequest<{ store?: LifeSyncStore }>('/api/autonomous/sync', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ triggerReason: 'startup_auto_sync' }),
           });
-          if (syncRes.ok) {
-            const syncData = await syncRes.json();
-            if (syncData.store) {
-              data = syncData.store as LifeSyncStore;
-            }
+          if (syncRes.ok && syncRes.data?.store) {
+            data = syncRes.data.store;
           }
         }
 
@@ -165,21 +164,15 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const persistStore = useCallback(async (next: LifeSyncStore) => {
     setStore(next);
-    try {
-      const res = await fetch('/api/store/sync', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(next),
-      });
-      if (!res.ok) {
-        const errBody = await res.json().catch(() => ({}));
-        throw new Error(errBody.error || 'Failed to persist changes to database');
-      }
-      const saved = (await res.json()) as LifeSyncStore;
-      setStore(saved);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Database sync error');
+    const res = await apiRequest<LifeSyncStore>('/api/store/sync', {
+      method: 'PUT',
+      body: JSON.stringify(next),
+    });
+    if (!res.ok || !res.data) {
+      setError(res.error || 'Failed to persist changes to database');
+      return;
     }
+    setStore(res.data);
   }, []);
 
   const updateStore = useCallback(
@@ -192,21 +185,19 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const syncAutonomousRoutine = useCallback(async (forceIfConfirmed = false) => {
     setError(null);
-    const res = await fetch('/api/autonomous/sync', {
+    const res = await apiRequest<{ store?: LifeSyncStore }>('/api/autonomous/sync', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         forceIfConfirmed,
         triggerReason: forceIfConfirmed ? 'manual_confirmed_sync' : 'autonomous_sync',
       }),
     });
-    const data = await res.json();
     if (!res.ok) {
-      setError(data.error || 'Failed to sync autonomous routine');
+      setError(res.error || 'Failed to sync autonomous routine');
       return;
     }
-    if (data.store) {
-      setStore(data.store);
+    if (res.data?.store) {
+      setStore(res.data.store);
     }
   }, []);
 
@@ -281,112 +272,104 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const checkIn = useCallback(async (shiftId?: string, notes?: string) => {
     setError(null);
-    const res = await fetch('/api/attendance/checkin', {
+    const res = await apiRequest<{ store: LifeSyncStore }>('/api/attendance/checkin', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ shiftId, notes }),
     });
-    const data = await res.json();
-    if (!res.ok) {
-      setError(data.error || 'Check-in failed');
-      throw new Error(data.error || 'Check-in failed');
+    if (!res.ok || !res.data?.store) {
+      const msg = res.error || 'Check-in failed';
+      setError(msg);
+      throw new Error(msg);
     }
-    setStore(data.store);
-    if (data.store.settings.soundAlertsEnabled) playSuccessTone();
+    setStore(res.data.store);
+    if (res.data.store.settings.soundAlertsEnabled) playSuccessTone();
   }, []);
 
   const checkOut = useCallback(async (notes?: string) => {
     setError(null);
-    const res = await fetch('/api/attendance/checkout', {
+    const res = await apiRequest<{ store: LifeSyncStore }>('/api/attendance/checkout', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ notes }),
     });
-    const data = await res.json();
-    if (!res.ok) {
-      setError(data.error || 'Check-out failed');
-      throw new Error(data.error || 'Check-out failed');
+    if (!res.ok || !res.data?.store) {
+      const msg = res.error || 'Check-out failed';
+      setError(msg);
+      throw new Error(msg);
     }
-    setStore(data.store);
-    if (data.store.settings.soundAlertsEnabled) playSuccessTone();
+    setStore(res.data.store);
+    if (res.data.store.settings.soundAlertsEnabled) playSuccessTone();
   }, []);
 
   const confirmDailyAttendance = useCallback(async (date: string) => {
     setError(null);
-    const res = await fetch('/api/attendance/confirm', {
+    const res = await apiRequest<{ store: LifeSyncStore }>('/api/attendance/confirm', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ date }),
     });
-    const data = await res.json();
-    if (res.ok) setStore(data.store);
+    if (res.ok && res.data?.store) setStore(res.data.store);
+    else if (!res.ok) setError(res.error || 'Failed to confirm attendance');
   }, []);
 
   const startBreak = useCallback(async (label?: string) => {
     setError(null);
-    const res = await fetch('/api/attendance/break/start', {
+    const res = await apiRequest<{ store: LifeSyncStore }>('/api/attendance/break/start', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ label }),
     });
-    const data = await res.json();
-    if (!res.ok) {
-      setError(data.error || 'Failed to start break');
+    if (!res.ok || !res.data?.store) {
+      setError(res.error || 'Failed to start break');
       return;
     }
-    setStore(data.store);
+    setStore(res.data.store);
   }, []);
 
   const endBreak = useCallback(async () => {
     setError(null);
-    const res = await fetch('/api/attendance/break/end', { method: 'POST' });
-    const data = await res.json();
-    if (!res.ok) {
-      setError(data.error || 'Failed to end break');
+    const res = await apiRequest<{ store: LifeSyncStore }>('/api/attendance/break/end', {
+      method: 'POST',
+    });
+    if (!res.ok || !res.data?.store) {
+      setError(res.error || 'Failed to end break');
       return;
     }
-    setStore(data.store);
+    setStore(res.data.store);
   }, []);
 
   const submitCorrection: LifeSyncContextValue['submitCorrection'] = useCallback(async (payload) => {
     setError(null);
-    const res = await fetch('/api/attendance/correct', {
+    const res = await apiRequest<{ store: LifeSyncStore }>('/api/attendance/correct', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
-    if (!res.ok) {
-      setError(data.error || 'Failed to apply correction');
-      throw new Error(data.error || 'Failed to apply correction');
+    if (!res.ok || !res.data?.store) {
+      const msg = res.error || 'Failed to apply correction';
+      setError(msg);
+      throw new Error(msg);
     }
-    setStore(data.store);
+    setStore(res.data.store);
   }, []);
 
   const reviewCorrection = useCallback(
     async (correctionId: string, decision: 'approved' | 'rejected') => {
       setError(null);
-      const res = await fetch('/api/attendance/correction-review', {
+      const res = await apiRequest<{ store: LifeSyncStore }>('/api/attendance/correction-review', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ correctionId, decision }),
       });
-      const data = await res.json();
-      if (res.ok) setStore(data.store);
+      if (res.ok && res.data?.store) setStore(res.data.store);
+      else if (!res.ok) setError(res.error || 'Failed to review correction');
     },
     [],
   );
 
   const recordPcEvent = useCallback(
     async (eventType: PcSystemEvent['eventType'], details?: string) => {
-      const res = await fetch('/api/system/pc-event', {
+      const res = await apiRequest<{ store: LifeSyncStore }>('/api/system/pc-event', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ eventType, details }),
       });
-      if (res.ok) {
-        const data = await res.json();
-        setStore(data.store);
+      if (res.ok && res.data?.store) {
+        setStore(res.data.store);
       }
     },
     [],
@@ -394,38 +377,42 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const triggerImHome = useCallback(async (commuteId?: string) => {
     setError(null);
-    const res = await fetch('/api/commute/im-home', {
+    const res = await apiRequest<{ store: LifeSyncStore }>('/api/commute/im-home', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ commuteId }),
     });
-    const data = await res.json();
-    if (res.ok) {
-      setStore(data.store);
-      if (data.store.settings.soundAlertsEnabled) playSuccessTone();
+    if (res.ok && res.data?.store) {
+      setStore(res.data.store);
+      if (res.data.store.settings.soundAlertsEnabled) playSuccessTone();
+    } else if (!res.ok) {
+      setError(res.error || 'Failed to trigger home arrival');
     }
   }, []);
 
   const activateShiftRoutine: LifeSyncContextValue['activateShiftRoutine'] = useCallback(
     async (payload) => {
       setError(null);
-      const res = await fetch('/api/shifts/activate', {
+      const res = await apiRequest<{
+        requiresConfirmation?: boolean;
+        impact: ShiftActivationImpact;
+        plan?: PlannerGenerationResult | null;
+        store?: LifeSyncStore;
+      }>('/api/shifts/activate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || 'Failed to activate shift routine');
-        throw new Error(data.error || 'Failed to activate shift routine');
+      if (!res.ok || !res.data) {
+        const msg = res.error || 'Failed to activate shift routine';
+        setError(msg);
+        throw new Error(msg);
       }
-      if (!data.requiresConfirmation && data.store) {
-        setStore(data.store);
+      if (!res.data.requiresConfirmation && res.data.store) {
+        setStore(res.data.store);
       }
       return {
-        requiresConfirmation: Boolean(data.requiresConfirmation),
-        impact: data.impact,
-        plan: data.plan ?? null,
+        requiresConfirmation: Boolean(res.data.requiresConfirmation),
+        impact: res.data.impact,
+        plan: res.data.plan ?? null,
       };
     },
     [],
@@ -434,18 +421,20 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const generateRoutinePlan: LifeSyncContextValue['generateRoutinePlan'] = useCallback(
     async (payload) => {
       setError(null);
-      const res = await fetch('/api/routines/generate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || 'Failed to generate daily schedule');
-        throw new Error(data.error || 'Failed to generate daily schedule');
+      const res = await apiRequest<{ plan: PlannerGenerationResult; store?: LifeSyncStore }>(
+        '/api/routines/generate',
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        },
+      );
+      if (!res.ok || !res.data) {
+        const msg = res.error || 'Failed to generate daily schedule';
+        setError(msg);
+        throw new Error(msg);
       }
-      if (data.store) setStore(data.store);
-      return data.plan as PlannerGenerationResult;
+      if (res.data.store) setStore(res.data.store);
+      return res.data.plan;
     },
     [],
   );
@@ -453,20 +442,23 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const rescheduleWithException: LifeSyncContextValue['rescheduleWithException'] = useCallback(
     async (payload) => {
       setError(null);
-      const res = await fetch('/api/routines/reschedule', {
+      const res = await apiRequest<{
+        plan: PlannerGenerationResult;
+        rescheduleResult: RescheduleResponse['rescheduleResult'];
+        store?: LifeSyncStore;
+      }>('/api/routines/reschedule', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || 'Failed to rebalance schedule');
-        throw new Error(data.error || 'Failed to rebalance schedule');
+      if (!res.ok || !res.data) {
+        const msg = res.error || 'Failed to rebalance schedule';
+        setError(msg);
+        throw new Error(msg);
       }
-      if (data.store) setStore(data.store);
+      if (res.data.store) setStore(res.data.store);
       return {
-        plan: data.plan as PlannerGenerationResult,
-        rescheduleResult: data.rescheduleResult,
+        plan: res.data.plan,
+        rescheduleResult: res.data.rescheduleResult,
       };
     },
     [],
@@ -475,27 +467,32 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const saveRoutineTemplate = useCallback(
     async (template: ShiftRoutineTemplate, regenerateToday = true) => {
       setError(null);
-      const res = await fetch(`/api/routines/templates/${encodeURIComponent(template.id)}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...template, regenerateToday }),
-      });
-      const data = await res.json();
+      const res = await apiRequest<{ store?: LifeSyncStore }>(
+        `/api/routines/templates/${encodeURIComponent(template.id)}`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({ ...template, regenerateToday }),
+        },
+      );
       if (!res.ok) {
-        setError(data.error || 'Failed to save routine template');
-        throw new Error(data.error || 'Failed to save routine template');
+        const msg = res.error || 'Failed to save routine template';
+        setError(msg);
+        throw new Error(msg);
       }
-      if (data.store) setStore(data.store);
+      if (res.data?.store) setStore(res.data.store);
     },
     [],
   );
 
   const resetRoutineTemplates = useCallback(async () => {
     setError(null);
-    const res = await fetch('/api/routines/templates/reset', { method: 'POST' });
-    const data = await res.json();
-    if (res.ok && data.store) {
-      setStore(data.store);
+    const res = await apiRequest<{ store?: LifeSyncStore }>('/api/routines/templates/reset', {
+      method: 'POST',
+    });
+    if (res.ok && res.data?.store) {
+      setStore(res.data.store);
+    } else if (!res.ok) {
+      setError(res.error || 'Failed to reset templates');
     }
   }, []);
 
@@ -530,22 +527,21 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   );
 
   const loadDemoData = useCallback(async () => {
-    const res = await fetch('/api/demo/load', { method: 'POST' });
-    if (res.ok) setStore(await res.json());
+    const res = await apiRequest<LifeSyncStore>('/api/demo/load', { method: 'POST' });
+    if (res.ok && res.data) setStore(res.data);
   }, []);
 
   const clearDemoData = useCallback(async () => {
-    const res = await fetch('/api/demo/clear', { method: 'POST' });
-    if (res.ok) setStore(await res.json());
+    const res = await apiRequest<LifeSyncStore>('/api/demo/clear', { method: 'POST' });
+    if (res.ok && res.data) setStore(res.data);
   }, []);
 
   const restoreSnapshot = useCallback(async (snapshot: LifeSyncStore) => {
-    const res = await fetch('/api/backups/restore', {
+    const res = await apiRequest<LifeSyncStore>('/api/backups/restore', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ snapshot }),
     });
-    if (res.ok) setStore(await res.json());
+    if (res.ok && res.data) setStore(res.data);
   }, []);
 
   return (

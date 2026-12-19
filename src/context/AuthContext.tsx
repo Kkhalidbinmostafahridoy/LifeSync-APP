@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useState } from 'react';
-import { apiRequest } from '../utils/apiClient.ts';
+import { apiRequest, getApiBaseUrl, setApiBaseUrl } from '../utils/apiClient.ts';
 
 export interface AuthUser {
   id: string;
@@ -14,17 +14,26 @@ interface AuthResponsePayload {
   user: AuthUser;
 }
 
+interface AuthActionResult {
+  ok: boolean;
+  error?: string;
+  isHtmlResponse?: boolean;
+}
+
 interface AuthContextValue {
   user: AuthUser | null;
   token: string | null;
   authModalOpen: boolean;
   authModalMode: 'signin' | 'signup';
-  openAuthModal: (mode?: 'signin' | 'signup') => void;
+  authNotice: string | null;
+  serverUrl: string;
+  saveServerUrl: (url: string) => { ok: boolean; error?: string };
+  openAuthModal: (mode?: 'signin' | 'signup', notice?: string | null) => void;
   closeAuthModal: () => void;
-  signUp: (params: { name: string; email: string; password: string }) => Promise<{ ok: boolean; error?: string }>;
-  signIn: (params: { email: string; password: string }) => Promise<{ ok: boolean; error?: string }>;
+  signUp: (params: { name: string; email: string; password: string }) => Promise<AuthActionResult>;
+  signIn: (params: { email: string; password: string }) => Promise<AuthActionResult>;
   signOut: () => Promise<void>;
-  checkConnection: () => Promise<{ ok: boolean; message: string }>;
+  checkConnection: () => Promise<{ ok: boolean; message: string; isHtmlResponse?: boolean }>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -35,14 +44,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [user, setUser] = useState<AuthUser | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalMode, setAuthModalMode] = useState<'signin' | 'signup'>('signin');
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [serverUrl, setServerUrl] = useState<string>(() => getApiBaseUrl());
 
-  const openAuthModal = useCallback((mode: 'signin' | 'signup' = 'signin') => {
+  const saveServerUrl = useCallback((raw: string) => {
+    const res = setApiBaseUrl(raw);
+    if (res.ok) setServerUrl(res.value);
+    return { ok: res.ok, error: res.error };
+  }, []);
+
+  const openAuthModal = useCallback((mode: 'signin' | 'signup' = 'signin', notice: string | null = null) => {
     setAuthModalMode(mode);
+    setAuthNotice(notice);
     setAuthModalOpen(true);
   }, []);
 
   const closeAuthModal = useCallback(() => {
     setAuthModalOpen(false);
+    setAuthNotice(null);
   }, []);
 
   const signUp = useCallback(async (params: { name: string; email: string; password: string }) => {
@@ -51,10 +70,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       body: JSON.stringify(params),
     });
     if (!res.ok || !res.data) {
-      return { ok: false, error: res.error || 'Could not create account.' };
+      return {
+        ok: false,
+        error: res.error || 'Could not create account.',
+        isHtmlResponse: res.isHtmlResponse,
+      };
     }
     setToken(res.data.token);
     setUser(res.data.user);
+    setAuthNotice(null);
     setAuthModalOpen(false);
     return { ok: true };
   }, []);
@@ -65,20 +89,34 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       body: JSON.stringify(params),
     });
     if (!res.ok || !res.data) {
-      return { ok: false, error: res.error || 'Could not sign in.' };
+      return {
+        ok: false,
+        error: res.error || 'Could not sign in.',
+        isHtmlResponse: res.isHtmlResponse,
+      };
     }
     setToken(res.data.token);
     setUser(res.data.user);
+    setAuthNotice(null);
     setAuthModalOpen(false);
     return { ok: true };
   }, []);
 
   const signOut = useCallback(async () => {
-    if (token) {
-      await apiRequest('/api/auth/signout', { method: 'POST', token });
-    }
+    const currentToken = token;
+    // Immediately clear session state so logout always works instantaneously on phones
     setToken(null);
     setUser(null);
+    setAuthModalMode('signin');
+    setAuthNotice('Signed out successfully. Sign in with another account or create a new one.');
+    setAuthModalOpen(true);
+    if (currentToken) {
+      void apiRequest('/api/auth/signout', {
+        method: 'POST',
+        token: currentToken,
+        timeoutMs: 4000,
+      });
+    }
   }, [token]);
 
   const checkConnection = useCallback(async () => {
@@ -86,7 +124,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (res.ok && res.data?.status === 'ok') {
       return { ok: true, message: 'Server connection OK — ready for sign up and sign in.' };
     }
-    return { ok: false, message: res.error || 'Could not reach the server.' };
+    return {
+      ok: false,
+      message: res.error || 'Could not reach the server.',
+      isHtmlResponse: res.isHtmlResponse,
+    };
   }, []);
 
   return (
@@ -96,6 +138,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         token,
         authModalOpen,
         authModalMode,
+        authNotice,
+        serverUrl,
+        saveServerUrl,
         openAuthModal,
         closeAuthModal,
         signUp,

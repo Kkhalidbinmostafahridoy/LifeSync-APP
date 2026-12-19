@@ -20,6 +20,7 @@ import type {
   TemporaryShiftChange,
 } from '../../services/shiftGovernance.ts';
 import type { Shift } from '../../types/lifesync.ts';
+import { apiRequest } from '../../utils/apiClient.ts';
 import {
   addDaysToDateStr,
   formatDuration,
@@ -99,17 +100,14 @@ export const ShiftModule: React.FC = () => {
   const loadGovernance = useCallback(async () => {
     setLoadingGov(true);
     try {
-      const res = await fetch('/api/shift-governance/overview');
-      if (res.ok) {
-        const data = (await res.json()) as GovernanceOverview;
-        setOverview(data);
-        if (data.employees.length > 0 && !data.employees.some((e) => e.id === monthlyEmpId)) {
-          setMonthlyEmpId(data.employees[0].id);
-          setTempEmpId(data.employees[0].id);
+      const res = await apiRequest<GovernanceOverview>('/api/shift-governance/overview');
+      if (res.ok && res.data) {
+        setOverview(res.data);
+        if (res.data.employees.length > 0 && !res.data.employees.some((e) => e.id === monthlyEmpId)) {
+          setMonthlyEmpId(res.data.employees[0].id);
+          setTempEmpId(res.data.employees[0].id);
         }
       }
-    } catch {
-      // ignore transient network failure; keep last snapshot
     } finally {
       setLoadingGov(false);
     }
@@ -149,9 +147,8 @@ export const ShiftModule: React.FC = () => {
     setMonthlyMsg(null);
     setMonthlyBusy(true);
     try {
-      const res = await fetch('/api/shift-governance/monthly', {
+      const res = await apiRequest<{ isUpdate?: boolean }>('/api/shift-governance/monthly', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           employeeId: monthlyEmpId,
           monthKey: monthlyKey,
@@ -160,16 +157,15 @@ export const ShiftModule: React.FC = () => {
           notes: monthlyNotes.trim(),
         }),
       });
-      const data = (await res.json()) as { error?: string; isUpdate?: boolean };
       if (!res.ok) {
         setMonthlyMsg({
           type: 'err',
-          text: data.error || 'Monthly shift assignment is locked for this period.',
+          text: res.error || 'Monthly shift assignment is locked for this period.',
         });
       } else {
         setMonthlyMsg({
           type: 'ok',
-          text: `Regular monthly shift ${data.isUpdate ? 'updated' : 'assigned'} for ${monthlyKey}.`,
+          text: `Regular monthly shift ${res.data?.isUpdate ? 'updated' : 'assigned'} for ${monthlyKey}.`,
         });
         setMonthlyNotes('');
       }
@@ -194,9 +190,8 @@ export const ShiftModule: React.FC = () => {
     }
     setTempBusy(true);
     try {
-      const res = await fetch('/api/shift-governance/temporary', {
+      const res = await apiRequest('/api/shift-governance/temporary', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           employeeId: tempEmpId,
           temporaryShiftId: tempShiftId,
@@ -206,9 +201,8 @@ export const ShiftModule: React.FC = () => {
           approvedBy: tempApprover.trim() || 'Admin',
         }),
       });
-      const data = (await res.json()) as { error?: string };
       if (!res.ok) {
-        setTempMsg({ type: 'err', text: data.error || 'Failed to save temporary shift change.' });
+        setTempMsg({ type: 'err', text: res.error || 'Failed to save temporary shift change.' });
       } else {
         setTempMsg({
           type: 'ok',
@@ -227,17 +221,15 @@ export const ShiftModule: React.FC = () => {
   const cancelTempChange = async (id: string) => {
     setTempMsg(null);
     try {
-      const res = await fetch(`/api/shift-governance/temporary/${encodeURIComponent(id)}/cancel`, {
+      const res = await apiRequest(`/api/shift-governance/temporary/${encodeURIComponent(id)}/cancel`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           actor: tempApprover.trim() || 'Admin',
           reason: 'Cancelled from Temporary Shift Change console — restored regular monthly shift',
         }),
       });
-      const data = (await res.json()) as { error?: string };
       if (!res.ok) {
-        setTempMsg({ type: 'err', text: data.error || 'Could not cancel temporary shift change.' });
+        setTempMsg({ type: 'err', text: res.error || 'Could not cancel temporary shift change.' });
       } else {
         setTempMsg({
           type: 'ok',

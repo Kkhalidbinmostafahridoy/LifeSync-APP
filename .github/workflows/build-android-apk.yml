@@ -21,15 +21,15 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
-          node-version: '22'
+          node-version: '24'
 
       - name: Setup Java 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '21'
@@ -44,7 +44,7 @@ jobs:
         env:
           SERVER_URL: ${{ inputs.server_url || vars.LIFESYNC_SERVER_URL || '' }}
         run: |
-          npm install --no-save @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps
+          npm install --no-save @capacitor/core@8 @capacitor/cli@8 @capacitor/android@8 --legacy-peer-deps
           node -e "
             const fs = require('fs');
             const rawUrl = (process.env.SERVER_URL || '').trim();
@@ -85,7 +85,7 @@ jobs:
           cp app/build/outputs/apk/debug/app-debug.apk ../LifeSync.apk
 
       - name: Upload LifeSync APK Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: LifeSync-Android-APK
           path: LifeSync.apk

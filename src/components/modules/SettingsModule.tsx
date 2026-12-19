@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Database, Download, RotateCcw, Save, Trash2, Upload } from 'lucide-react';
 import { useLifeSync } from '../../context/LifeSyncContext.tsx';
 import type { LifeSyncStore } from '../../types/lifesync.ts';
+import { apiRequest } from '../../utils/apiClient.ts';
 
 interface BackupEntry {
   name: string;
@@ -38,10 +39,9 @@ export const SettingsModule: React.FC = () => {
 
   const refreshBackups = async () => {
     try {
-      const res = await fetch('/api/backups');
-      if (res.ok) {
-        const data = await res.json();
-        setBackups(data.backups || []);
+      const res = await apiRequest<{ backups?: BackupEntry[] }>('/api/backups');
+      if (res.ok && res.data) {
+        setBackups(res.data.backups || []);
       }
     } catch {
       // ignore
@@ -88,19 +88,17 @@ export const SettingsModule: React.FC = () => {
   };
 
   const createServerBackup = async () => {
-    await fetch('/api/backups/create', { method: 'POST' });
+    await apiRequest('/api/backups/create', { method: 'POST' });
     await refreshBackups();
   };
 
   const restoreServerBackup = async (backupName: string) => {
-    const res = await fetch('/api/backups/restore', {
+    const res = await apiRequest<LifeSyncStore>('/api/backups/restore', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ backupName }),
     });
-    if (res.ok) {
-      const data = (await res.json()) as LifeSyncStore;
-      await restoreSnapshot(data);
+    if (res.ok && res.data) {
+      await restoreSnapshot(res.data);
     }
   };
 

@@ -29,6 +29,7 @@ import type {
   NotificationChannelType,
   NotificationDiagnosticsData,
 } from '../../types/notifications.ts';
+import { apiRequest } from '../../utils/apiClient.ts';
 import { formatIsoToDhaka12h } from '../../utils/dhakaTime.ts';
 
 interface ChannelStatusDetail {
@@ -71,10 +72,9 @@ export const NotificationsModule: React.FC = () => {
   const fetchDiagnostics = async () => {
     setLoadingDiag(true);
     try {
-      const res = await fetch('/api/notifications/diagnostics');
-      if (res.ok) {
-        const data = await res.json();
-        setDiagnostics(data);
+      const res = await apiRequest<NotificationDiagnosticsData>('/api/notifications/diagnostics');
+      if (res.ok && res.data) {
+        setDiagnostics(res.data);
       }
     } catch (e) {
       console.error('Failed to load notification diagnostics:', e);
@@ -94,26 +94,30 @@ export const NotificationsModule: React.FC = () => {
     setTesting(true);
     setTestResult(null);
     try {
-      const res = await fetch('/api/notifications/test', {
+      const res = await apiRequest<{
+        success?: boolean;
+        overallStatus?: string;
+        message?: string;
+        channelStatuses?: Record<string, ChannelStatusDetail>;
+        store?: typeof store;
+      }>('/api/notifications/test', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ channel: ch }),
       });
-      const data = await res.json();
+      const data = res.data;
       setTestResult({
-        success: data.success,
-        overallStatus: data.overallStatus || (data.success ? 'delivered' : 'failed'),
-        message: data.message || 'Dispatch completed',
-        channelStatuses: data.channelStatuses || {},
+        success: Boolean(res.ok && data?.success),
+        overallStatus: data?.overallStatus || (res.ok && data?.success ? 'delivered' : 'failed'),
+        message: data?.message || res.error || 'Dispatch completed',
+        channelStatuses: data?.channelStatuses || {},
       });
 
-      if (data.store) {
-        updateStore(() => data.store);
-      } else {
-        const storeRes = await fetch('/api/store');
-        if (storeRes.ok) {
-          const nextStore = await storeRes.json();
-          updateStore(() => nextStore);
+      if (data?.store) {
+        updateStore(() => data.store!);
+      } else if (res.ok) {
+        const storeRes = await apiRequest<typeof store>('/api/store');
+        if (storeRes.ok && storeRes.data) {
+          updateStore(() => storeRes.data!);
         }
       }
       fetchDiagnostics();
@@ -132,10 +136,11 @@ export const NotificationsModule: React.FC = () => {
   const handleTriggerWorkerTick = async () => {
     setWorkerTicking(true);
     try {
-      const res = await fetch('/api/notifications/worker/tick', { method: 'POST' });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.store) updateStore(() => data.store);
+      const res = await apiRequest<{ store?: typeof store }>('/api/notifications/worker/tick', {
+        method: 'POST',
+      });
+      if (res.ok && res.data) {
+        if (res.data.store) updateStore(() => res.data!.store!);
         fetchDiagnostics();
       }
     } finally {
@@ -146,14 +151,12 @@ export const NotificationsModule: React.FC = () => {
   const handleRetryItem = async (itemId: string) => {
     setRetryingId(itemId);
     try {
-      const res = await fetch('/api/notifications/retry', {
+      const res = await apiRequest<{ store?: typeof store }>('/api/notifications/retry', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ queueItemId: itemId }),
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.store) updateStore(() => data.store);
+      if (res.ok && res.data) {
+        if (res.data.store) updateStore(() => res.data!.store!);
         fetchDiagnostics();
       }
     } finally {
@@ -172,9 +175,8 @@ export const NotificationsModule: React.FC = () => {
     setSavingSettings(true);
     setSaveSuccess(false);
     try {
-      const res = await fetch('/api/store', {
+      const res = await apiRequest('/api/store', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(store),
       });
       if (res.ok) {

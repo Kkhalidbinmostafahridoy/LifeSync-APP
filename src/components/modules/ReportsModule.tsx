@@ -13,6 +13,7 @@ import { computeMonthlyAttendanceSummary } from '../../services/attendanceEngine
 import { exportMonthlyExcelReport, exportMonthlyPdfReport } from '../../services/exportService.ts';
 import type { GeneratedReportRecord } from '../../services/shiftGovernance.ts';
 import type { FinePolicy } from '../../types/lifesync.ts';
+import { apiRequest, resolveApiUrl } from '../../utils/apiClient.ts';
 import { formatDuration, formatIsoToDhaka12h, getDhakaParts } from '../../utils/dhakaTime.ts';
 
 interface SqliteBackupEntry {
@@ -61,18 +62,16 @@ export const ReportsModule: React.FC = () => {
   const loadHub = useCallback(async () => {
     try {
       const [rptRes, bakRes] = await Promise.all([
-        fetch('/api/reports/generated?limit=120'),
-        fetch('/api/backups/sqlite'),
-      ]);
-      if (rptRes.ok) {
-        const data = (await rptRes.json()) as {
+        apiRequest<{
           latestByType: Record<string, { pdf: GeneratedReportRecord | null; xlsx: GeneratedReportRecord | null }>;
-        };
-        setLatestByType(data.latestByType || {});
+        }>('/api/reports/generated?limit=120'),
+        apiRequest<{ backups: SqliteBackupEntry[] }>('/api/backups/sqlite'),
+      ]);
+      if (rptRes.ok && rptRes.data) {
+        setLatestByType(rptRes.data.latestByType || {});
       }
-      if (bakRes.ok) {
-        const data = (await bakRes.json()) as { backups: SqliteBackupEntry[] };
-        setBackups(data.backups || []);
+      if (bakRes.ok && bakRes.data) {
+        setBackups(bakRes.data.backups || []);
       }
     } catch {
       // keep existing UI state
@@ -89,24 +88,22 @@ export const ReportsModule: React.FC = () => {
     try {
       const periodKey =
         reportType === 'daily' || reportType === 'weekly' ? undefined : monthValue;
-      const res = await fetch('/api/reports/generate', {
+      const res = await apiRequest<{ created?: GeneratedReportRecord[] }>('/api/reports/generate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           reportType,
           periodKey,
           actor: store.settings.userName || 'Manual',
         }),
       });
-      const data = (await res.json()) as { error?: string; created?: GeneratedReportRecord[] };
       if (!res.ok) {
-        setHubNotice({ type: 'err', text: data.error || 'Failed to generate report files.' });
+        setHubNotice({ type: 'err', text: res.error || 'Failed to generate report files.' });
       } else {
         setHubNotice({
           type: 'ok',
           text:
             reportType === 'all'
-              ? `Generated ${data.created?.length ?? 0} PDF & Excel report files successfully.`
+              ? `Generated ${res.data?.created?.length ?? 0} PDF & Excel report files successfully.`
               : `Generated PDF & Excel pair for "${reportType}". Ready to download below.`,
         });
       }
@@ -122,18 +119,16 @@ export const ReportsModule: React.FC = () => {
     setHubNotice(null);
     setBackupBusy(true);
     try {
-      const res = await fetch('/api/backups/sqlite/create', {
+      const res = await apiRequest<{ backup?: SqliteBackupEntry }>('/api/backups/sqlite/create', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reason: 'manual' }),
       });
-      const data = (await res.json()) as { error?: string; backup?: SqliteBackupEntry };
       if (!res.ok) {
-        setHubNotice({ type: 'err', text: data.error || 'Backup failed.' });
-      } else if (data.backup) {
+        setHubNotice({ type: 'err', text: res.error || 'Backup failed.' });
+      } else if (res.data?.backup) {
         setHubNotice({
           type: 'ok',
-          text: `Safe SQLite backup created: ${data.backup.fileName} (${formatBytes(data.backup.sizeBytes)}).`,
+          text: `Safe SQLite backup created: ${res.data.backup.fileName} (${formatBytes(res.data.backup.sizeBytes)}).`,
         });
       }
       await loadHub();
@@ -300,7 +295,7 @@ export const ReportsModule: React.FC = () => {
                       <div className="flex items-center gap-2">
                         {pdf ? (
                           <a
-                            href={`/api/reports/download/${encodeURIComponent(pdf.id)}`}
+                            href={resolveApiUrl(`/api/reports/download/${encodeURIComponent(pdf.id)}`)}
                             className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/30 font-medium"
                           >
                             <Download className="w-3 h-3" />
@@ -311,7 +306,7 @@ export const ReportsModule: React.FC = () => {
                         )}
                         {xlsx ? (
                           <a
-                            href={`/api/reports/download/${encodeURIComponent(xlsx.id)}`}
+                            href={resolveApiUrl(`/api/reports/download/${encodeURIComponent(xlsx.id)}`)}
                             className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 font-medium"
                           >
                             <Download className="w-3 h-3" />

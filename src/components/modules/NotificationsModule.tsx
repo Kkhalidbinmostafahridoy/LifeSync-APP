@@ -29,7 +29,7 @@ import type {
   NotificationChannelType,
   NotificationDiagnosticsData,
 } from '../../types/notifications.ts';
-import { apiRequest } from '../../utils/apiClient.ts';
+import { apiRequest, isServerUnavailableResult, shouldUseLocalMode } from '../../utils/apiClient.ts';
 import { formatIsoToDhaka12h } from '../../utils/dhakaTime.ts';
 
 interface ChannelStatusDetail {
@@ -49,7 +49,7 @@ interface TestRunResult {
 }
 
 export const NotificationsModule: React.FC = () => {
-  const { store, updateStore } = useLifeSync();
+  const { store, updateStore, connectionMode } = useLifeSync();
   const [activeSubTab, setActiveSubTab] = useState<'bench' | 'queue' | 'logs' | 'settings'>('bench');
   const [testChannel, setTestChannel] = useState<'both' | 'email' | 'whatsapp' | 'windows_toast'>('both');
   const [testing, setTesting] = useState(false);
@@ -68,29 +68,48 @@ export const NotificationsModule: React.FC = () => {
   const prefs = store.notificationPreferences;
   const queue = store.notificationQueue || [];
   const logs = store.notificationEventLogs || [];
+  const isLocalOnly = connectionMode === 'local' || shouldUseLocalMode();
 
   const fetchDiagnostics = async () => {
+    if (isLocalOnly) {
+      setDiagnostics(null);
+      return;
+    }
     setLoadingDiag(true);
     try {
       const res = await apiRequest<NotificationDiagnosticsData>('/api/notifications/diagnostics');
       if (res.ok && res.data) {
         setDiagnostics(res.data);
       }
-    } catch (e) {
-      console.error('Failed to load notification diagnostics:', e);
+    } catch {
+      // keep existing diagnostics
     } finally {
       setLoadingDiag(false);
     }
   };
 
   useEffect(() => {
-    fetchDiagnostics();
-    const interval = setInterval(fetchDiagnostics, 15000);
+    if (isLocalOnly) {
+      setDiagnostics(null);
+      return;
+    }
+    void fetchDiagnostics();
+    const interval = setInterval(() => void fetchDiagnostics(), 15000);
     return () => clearInterval(interval);
-  }, []);
+  }, [isLocalOnly]);
 
   const handleRunTest = async (channelOverride?: 'both' | 'email' | 'whatsapp' | 'windows_toast') => {
     const ch = channelOverride || testChannel;
+    if (isLocalOnly) {
+      setTestResult({
+        success: false,
+        overallStatus: 'offline_device_mode',
+        message:
+          'Running in on-device offline mode. Connect to the live LifeSync server to dispatch real SMTP Email or Meta WhatsApp API messages.',
+        channelStatuses: {},
+      });
+      return;
+    }
     setTesting(true);
     setTestResult(null);
     try {
@@ -104,6 +123,16 @@ export const NotificationsModule: React.FC = () => {
         method: 'POST',
         body: JSON.stringify({ channel: ch }),
       });
+      if (isServerUnavailableResult(res)) {
+        setTestResult({
+          success: false,
+          overallStatus: 'offline_device_mode',
+          message:
+            'Backend notification service is currently unavailable. Please retry when connected.',
+          channelStatuses: {},
+        });
+        return;
+      }
       const data = res.data;
       setTestResult({
         success: Boolean(res.ok && data?.success),
@@ -113,14 +142,14 @@ export const NotificationsModule: React.FC = () => {
       });
 
       if (data?.store) {
-        updateStore(() => data.store!);
+        await updateStore(() => data.store!);
       } else if (res.ok) {
         const storeRes = await apiRequest<typeof store>('/api/store');
         if (storeRes.ok && storeRes.data) {
-          updateStore(() => storeRes.data!);
+          await updateStore(() => storeRes.data!);
         }
       }
-      fetchDiagnostics();
+      await fetchDiagnostics();
     } catch (err) {
       setTestResult({
         success: false,
@@ -134,14 +163,15 @@ export const NotificationsModule: React.FC = () => {
   };
 
   const handleTriggerWorkerTick = async () => {
+    if (isLocalOnly) return;
     setWorkerTicking(true);
     try {
       const res = await apiRequest<{ store?: typeof store }>('/api/notifications/worker/tick', {
         method: 'POST',
       });
       if (res.ok && res.data) {
-        if (res.data.store) updateStore(() => res.data!.store!);
-        fetchDiagnostics();
+        if (res.data.store) await updateStore(() => res.data!.store!);
+        await fetchDiagnostics();
       }
     } finally {
       setWorkerTicking(false);
@@ -149,6 +179,7 @@ export const NotificationsModule: React.FC = () => {
   };
 
   const handleRetryItem = async (itemId: string) => {
+    if (isLocalOnly) return;
     setRetryingId(itemId);
     try {
       const res = await apiRequest<{ store?: typeof store }>('/api/notifications/retry', {
@@ -156,8 +187,8 @@ export const NotificationsModule: React.FC = () => {
         body: JSON.stringify({ queueItemId: itemId }),
       });
       if (res.ok && res.data) {
-        if (res.data.store) updateStore(() => res.data!.store!);
-        fetchDiagnostics();
+        if (res.data.store) await updateStore(() => res.data!.store!);
+        await fetchDiagnostics();
       }
     } finally {
       setRetryingId(null);
@@ -165,7 +196,7 @@ export const NotificationsModule: React.FC = () => {
   };
 
   const handleClearQueue = () => {
-    updateStore((prev) => ({
+    void updateStore((prev) => ({
       ...prev,
       notificationQueue: [],
     }));
@@ -175,15 +206,10 @@ export const NotificationsModule: React.FC = () => {
     setSavingSettings(true);
     setSaveSuccess(false);
     try {
-      const res = await apiRequest('/api/store', {
-        method: 'POST',
-        body: JSON.stringify(store),
-      });
-      if (res.ok) {
-        setSaveSuccess(true);
-        setTimeout(() => setSaveSuccess(false), 4000);
-        fetchDiagnostics();
-      }
+      await updateStore((prev) => prev);
+      setSaveSuccess(true);
+      setTimeout(() => setSaveSuccess(false), 4000);
+      await fetchDiagnostics();
     } finally {
       setSavingSettings(false);
     }
@@ -426,19 +452,21 @@ export const NotificationsModule: React.FC = () => {
             <div className="pt-0.5">
               <button
                 type="button"
-                onClick={() => {
-                  updateStore((prev) => ({
+                onClick={async () => {
+                  await updateStore((prev) => ({
                     ...prev,
                     notificationPreferences: {
                       ...prev.notificationPreferences,
                       simulationMode: !prev.notificationPreferences.simulationMode,
                     },
                   }));
-                  setTimeout(handleSaveCredentials, 100);
+                  await fetchDiagnostics();
                 }}
                 className="text-[10px] font-medium text-purple-600 dark:text-purple-400 hover:underline"
               >
-                {diagnostics?.simulationMode ? 'Switch to Live Mode' : 'Enable Sandbox Mode'}
+                {prefs.simulationMode || diagnostics?.simulationMode
+                  ? 'Switch to Live Mode'
+                  : 'Enable Sandbox Mode'}
               </button>
             </div>
           </div>
@@ -1066,7 +1094,9 @@ export const NotificationsModule: React.FC = () => {
                               pass: '',
                               from: '',
                             }),
-                            port: Number(e.target.value),
+                            port: Number.isFinite(Number(e.target.value)) && Number(e.target.value) > 0
+                              ? Number(e.target.value)
+                              : 587,
                           },
                         },
                       }))

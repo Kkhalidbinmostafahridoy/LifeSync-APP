@@ -38,7 +38,12 @@ import {
   localSyncAutonomousRoutine,
   localTriggerImHome,
 } from '../services/localStoreActions.ts';
-import { apiRequest, SERVER_URL_CHANGED_EVENT } from '../utils/apiClient.ts';
+import {
+  apiRequest,
+  isServerUnavailableResult,
+  SERVER_URL_CHANGED_EVENT,
+  shouldUseLocalMode,
+} from '../utils/apiClient.ts';
 import { getDhakaDateStr } from '../utils/dhakaTime.ts';
 
 const OFFLINE_STORE_KEY = 'lifesync_offline_store_v1';
@@ -175,16 +180,33 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, [store.settings.theme]);
 
   const loadFromServer = useCallback(async () => {
+    const enterLocalMode = (reason?: string, isHtml = true) => {
+      setNeedsServerConfig(true);
+      setConnectionMode('local');
+      setError(null);
+      let base = readOfflineStore() ?? storeRef.current;
+      const evalState = evaluateAutonomousRoutineState(base, new Date());
+      if (
+        evalState.needsAutonomousSync &&
+        !evalState.hasUnconfirmedShiftConflict &&
+        base.settings.autoScheduleEnabled !== false
+      ) {
+        base = localSyncAutonomousRoutine(base, false);
+      }
+      setStore(base);
+      writeOfflineStore(base);
+      return { ok: false, error: reason, isHtmlResponse: isHtml };
+    };
+
     try {
+      if (shouldUseLocalMode()) {
+        return enterLocalMode('Running in on-device mode.', true);
+      }
+
       const res = await apiRequest<LifeSyncStore>('/api/store');
       if (!res.ok || !res.data) {
-        if (res.isHtmlResponse) {
-          setNeedsServerConfig(true);
-          setConnectionMode('local');
-          setError(null);
-          const cached = readOfflineStore();
-          if (cached) setStore(cached);
-          return { ok: false, error: res.error, isHtmlResponse: true };
+        if (isServerUnavailableResult(res)) {
+          return enterLocalMode(res.error, Boolean(res.isHtmlResponse));
         }
         setError(res.error || 'Failed to load workspace from backend database');
         return { ok: false, error: res.error, isHtmlResponse: false };
@@ -243,7 +265,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const persistStore = useCallback(async (next: LifeSyncStore) => {
     setStore(next);
     writeOfflineStore(next);
-    if (connectionModeRef.current === 'local') {
+    if (connectionModeRef.current === 'local' || shouldUseLocalMode()) {
       return;
     }
     const res = await apiRequest<LifeSyncStore>('/api/store/sync', {
@@ -251,7 +273,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       body: JSON.stringify(next),
     });
     if (!res.ok || !res.data) {
-      if (res.isHtmlResponse) {
+      if (isServerUnavailableResult(res)) {
         setNeedsServerConfig(true);
         setConnectionMode('local');
         return;
@@ -272,7 +294,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   );
 
   const syncAutonomousRoutine = useCallback(async (forceIfConfirmed = false) => {
-    if (connectionModeRef.current === 'local') {
+    if (connectionModeRef.current === 'local' || shouldUseLocalMode()) {
       const next = localSyncAutonomousRoutine(storeRef.current, forceIfConfirmed);
       setStore(next);
       writeOfflineStore(next);
@@ -287,7 +309,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }),
     });
     if (!res.ok) {
-      if (res.isHtmlResponse) {
+      if (isServerUnavailableResult(res)) {
         setNeedsServerConfig(true);
         setConnectionMode('local');
         const next = localSyncAutonomousRoutine(storeRef.current, forceIfConfirmed);
@@ -380,7 +402,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const checkIn = useCallback(async (shiftId?: string, notes?: string) => {
     setError(null);
-    if (connectionModeRef.current === 'local') {
+    if ((connectionModeRef.current === 'local' || shouldUseLocalMode())) {
       const localRes = localCheckIn(storeRef.current, shiftId, notes);
       if (!localRes.ok || !localRes.store) {
         const msg = localRes.error || 'Check-in failed';
@@ -395,7 +417,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       method: 'POST',
       body: JSON.stringify({ shiftId, notes }),
     });
-    if (res.isHtmlResponse) {
+    if (isServerUnavailableResult(res)) {
       setNeedsServerConfig(true);
       setConnectionMode('local');
       const localRes = localCheckIn(storeRef.current, shiftId, notes);
@@ -419,7 +441,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const checkOut = useCallback(async (notes?: string) => {
     setError(null);
-    if (connectionModeRef.current === 'local') {
+    if ((connectionModeRef.current === 'local' || shouldUseLocalMode())) {
       const localRes = localCheckOut(storeRef.current, notes);
       if (!localRes.ok || !localRes.store) {
         const msg = localRes.error || 'Check-out failed';
@@ -434,7 +456,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       method: 'POST',
       body: JSON.stringify({ notes }),
     });
-    if (res.isHtmlResponse) {
+    if (isServerUnavailableResult(res)) {
       setNeedsServerConfig(true);
       setConnectionMode('local');
       const localRes = localCheckOut(storeRef.current, notes);
@@ -458,7 +480,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const confirmDailyAttendance = useCallback(async (date: string) => {
     setError(null);
-    if (connectionModeRef.current === 'local') {
+    if ((connectionModeRef.current === 'local' || shouldUseLocalMode())) {
       applyLocalStore(localConfirmDailyAttendance(storeRef.current, date));
       return;
     }
@@ -466,7 +488,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       method: 'POST',
       body: JSON.stringify({ date }),
     });
-    if (res.isHtmlResponse) {
+    if (isServerUnavailableResult(res)) {
       setNeedsServerConfig(true);
       setConnectionMode('local');
       applyLocalStore(localConfirmDailyAttendance(storeRef.current, date));
@@ -479,7 +501,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const startBreak = useCallback(async (label?: string) => {
     setError(null);
-    if (connectionModeRef.current === 'local') {
+    if ((connectionModeRef.current === 'local' || shouldUseLocalMode())) {
       const localRes = localStartBreak(storeRef.current, label);
       if (!localRes.ok || !localRes.store) {
         setError(localRes.error || 'Failed to start break');
@@ -492,7 +514,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       method: 'POST',
       body: JSON.stringify({ label }),
     });
-    if (res.isHtmlResponse) {
+    if (isServerUnavailableResult(res)) {
       setNeedsServerConfig(true);
       setConnectionMode('local');
       const localRes = localStartBreak(storeRef.current, label);
@@ -509,7 +531,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const endBreak = useCallback(async () => {
     setError(null);
-    if (connectionModeRef.current === 'local') {
+    if ((connectionModeRef.current === 'local' || shouldUseLocalMode())) {
       const localRes = localEndBreak(storeRef.current);
       if (!localRes.ok || !localRes.store) {
         setError(localRes.error || 'Failed to end break');
@@ -521,7 +543,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const res = await apiRequest<{ store: LifeSyncStore }>('/api/attendance/break/end', {
       method: 'POST',
     });
-    if (res.isHtmlResponse) {
+    if (isServerUnavailableResult(res)) {
       setNeedsServerConfig(true);
       setConnectionMode('local');
       const localRes = localEndBreak(storeRef.current);
@@ -538,7 +560,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const submitCorrection: LifeSyncContextValue['submitCorrection'] = useCallback(async (payload) => {
     setError(null);
-    if (connectionModeRef.current === 'local') {
+    if ((connectionModeRef.current === 'local' || shouldUseLocalMode())) {
       applyLocalStore(localSubmitCorrection(storeRef.current, payload));
       return;
     }
@@ -546,7 +568,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       method: 'POST',
       body: JSON.stringify(payload),
     });
-    if (res.isHtmlResponse) {
+    if (isServerUnavailableResult(res)) {
       setNeedsServerConfig(true);
       setConnectionMode('local');
       applyLocalStore(localSubmitCorrection(storeRef.current, payload));
@@ -563,7 +585,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const reviewCorrection = useCallback(
     async (correctionId: string, decision: 'approved' | 'rejected') => {
       setError(null);
-      if (connectionModeRef.current === 'local') {
+      if ((connectionModeRef.current === 'local' || shouldUseLocalMode())) {
         applyLocalStore(localReviewCorrection(storeRef.current, correctionId, decision));
         return;
       }
@@ -571,7 +593,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         method: 'POST',
         body: JSON.stringify({ correctionId, decision }),
       });
-      if (res.isHtmlResponse) {
+      if (isServerUnavailableResult(res)) {
         setNeedsServerConfig(true);
         setConnectionMode('local');
         applyLocalStore(localReviewCorrection(storeRef.current, correctionId, decision));
@@ -586,7 +608,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const recordPcEvent = useCallback(
     async (eventType: PcSystemEvent['eventType'], details?: string) => {
-      if (connectionModeRef.current === 'local') {
+      if ((connectionModeRef.current === 'local' || shouldUseLocalMode())) {
         applyLocalStore(localRecordPcEvent(storeRef.current, eventType, details));
         return;
       }
@@ -594,7 +616,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         method: 'POST',
         body: JSON.stringify({ eventType, details }),
       });
-      if (res.isHtmlResponse) {
+      if (isServerUnavailableResult(res)) {
         setNeedsServerConfig(true);
         setConnectionMode('local');
         applyLocalStore(localRecordPcEvent(storeRef.current, eventType, details));
@@ -607,7 +629,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const triggerImHome = useCallback(async (commuteId?: string) => {
     setError(null);
-    if (connectionModeRef.current === 'local') {
+    if ((connectionModeRef.current === 'local' || shouldUseLocalMode())) {
       const next = localTriggerImHome(storeRef.current, commuteId);
       applyLocalStore(next);
       if (next.settings.soundAlertsEnabled) playSuccessTone();
@@ -617,7 +639,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       method: 'POST',
       body: JSON.stringify({ commuteId }),
     });
-    if (res.isHtmlResponse) {
+    if (isServerUnavailableResult(res)) {
       setNeedsServerConfig(true);
       setConnectionMode('local');
       const next = localTriggerImHome(storeRef.current, commuteId);
@@ -634,7 +656,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const activateShiftRoutine: LifeSyncContextValue['activateShiftRoutine'] = useCallback(
     async (payload) => {
       setError(null);
-      if (connectionModeRef.current === 'local') {
+      if ((connectionModeRef.current === 'local' || shouldUseLocalMode())) {
         const localRes = localActivateShiftRoutine(storeRef.current, payload);
         if (!localRes.requiresConfirmation) applyLocalStore(localRes.store);
         return {
@@ -652,7 +674,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         method: 'POST',
         body: JSON.stringify(payload),
       });
-      if (res.isHtmlResponse) {
+      if (isServerUnavailableResult(res)) {
         setNeedsServerConfig(true);
         setConnectionMode('local');
         const localRes = localActivateShiftRoutine(storeRef.current, payload);
@@ -683,7 +705,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const generateRoutinePlan: LifeSyncContextValue['generateRoutinePlan'] = useCallback(
     async (payload) => {
       setError(null);
-      if (connectionModeRef.current === 'local') {
+      if ((connectionModeRef.current === 'local' || shouldUseLocalMode())) {
         const localRes = localGenerateRoutinePlan(storeRef.current, payload);
         applyLocalStore(localRes.store);
         return localRes.plan;
@@ -695,7 +717,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           body: JSON.stringify(payload),
         },
       );
-      if (res.isHtmlResponse) {
+      if (isServerUnavailableResult(res)) {
         setNeedsServerConfig(true);
         setConnectionMode('local');
         const localRes = localGenerateRoutinePlan(storeRef.current, payload);
@@ -716,7 +738,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const rescheduleWithException: LifeSyncContextValue['rescheduleWithException'] = useCallback(
     async (payload) => {
       setError(null);
-      if (connectionModeRef.current === 'local') {
+      if ((connectionModeRef.current === 'local' || shouldUseLocalMode())) {
         const localRes = localRescheduleWithException(storeRef.current, payload);
         applyLocalStore(localRes.store);
         return { plan: localRes.plan, rescheduleResult: localRes.rescheduleResult };
@@ -729,7 +751,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         method: 'POST',
         body: JSON.stringify(payload),
       });
-      if (res.isHtmlResponse) {
+      if (isServerUnavailableResult(res)) {
         setNeedsServerConfig(true);
         setConnectionMode('local');
         const localRes = localRescheduleWithException(storeRef.current, payload);
@@ -753,7 +775,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const saveRoutineTemplate = useCallback(
     async (template: ShiftRoutineTemplate, regenerateToday = true) => {
       setError(null);
-      if (connectionModeRef.current === 'local') {
+      if ((connectionModeRef.current === 'local' || shouldUseLocalMode())) {
         applyLocalStore(localSaveRoutineTemplate(storeRef.current, template, regenerateToday));
         return;
       }
@@ -764,7 +786,7 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           body: JSON.stringify({ ...template, regenerateToday }),
         },
       );
-      if (res.isHtmlResponse) {
+      if (isServerUnavailableResult(res)) {
         setNeedsServerConfig(true);
         setConnectionMode('local');
         applyLocalStore(localSaveRoutineTemplate(storeRef.current, template, regenerateToday));
@@ -782,14 +804,14 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const resetRoutineTemplates = useCallback(async () => {
     setError(null);
-    if (connectionModeRef.current === 'local') {
+    if ((connectionModeRef.current === 'local' || shouldUseLocalMode())) {
       applyLocalStore(localResetRoutineTemplates(storeRef.current));
       return;
     }
     const res = await apiRequest<{ store?: LifeSyncStore }>('/api/routines/templates/reset', {
       method: 'POST',
     });
-    if (res.isHtmlResponse) {
+    if (isServerUnavailableResult(res)) {
       setNeedsServerConfig(true);
       setConnectionMode('local');
       applyLocalStore(localResetRoutineTemplates(storeRef.current));
@@ -831,37 +853,44 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   );
 
   const loadDemoData = useCallback(async () => {
-    if (connectionModeRef.current === 'local') {
+    setError(null);
+    if (connectionModeRef.current === 'local' || shouldUseLocalMode()) {
       applyLocalStore(localLoadDemoData());
       return;
     }
     const res = await apiRequest<LifeSyncStore>('/api/demo/load', { method: 'POST' });
-    if (res.isHtmlResponse) {
+    if (isServerUnavailableResult(res)) {
       setNeedsServerConfig(true);
       setConnectionMode('local');
       applyLocalStore(localLoadDemoData());
     } else if (res.ok && res.data) {
       applyLocalStore(res.data);
+    } else if (!res.ok) {
+      setError(res.error || 'Failed to load sample demonstration data');
     }
   }, [applyLocalStore]);
 
   const clearDemoData = useCallback(async () => {
-    if (connectionModeRef.current === 'local') {
+    setError(null);
+    if (connectionModeRef.current === 'local' || shouldUseLocalMode()) {
       applyLocalStore(localClearDemoData());
       return;
     }
     const res = await apiRequest<LifeSyncStore>('/api/demo/clear', { method: 'POST' });
-    if (res.isHtmlResponse) {
+    if (isServerUnavailableResult(res)) {
       setNeedsServerConfig(true);
       setConnectionMode('local');
       applyLocalStore(localClearDemoData());
     } else if (res.ok && res.data) {
       applyLocalStore(res.data);
+    } else if (!res.ok) {
+      setError(res.error || 'Failed to clear sample data');
     }
   }, [applyLocalStore]);
 
   const restoreSnapshot = useCallback(async (snapshot: LifeSyncStore) => {
-    if (connectionModeRef.current === 'local') {
+    setError(null);
+    if (connectionModeRef.current === 'local' || shouldUseLocalMode()) {
       applyLocalStore(snapshot);
       return;
     }
@@ -869,12 +898,14 @@ export const LifeSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       method: 'POST',
       body: JSON.stringify({ snapshot }),
     });
-    if (res.isHtmlResponse) {
+    if (isServerUnavailableResult(res)) {
       setNeedsServerConfig(true);
       setConnectionMode('local');
       applyLocalStore(snapshot);
     } else if (res.ok && res.data) {
       applyLocalStore(res.data);
+    } else if (!res.ok) {
+      setError(res.error || 'Failed to restore snapshot');
     }
   }, [applyLocalStore]);
 

@@ -40,7 +40,11 @@ import {
   getDhakaParts,
   minutesBetweenIso,
 } from '../../utils/dhakaTime.ts';
-import { apiRequest, resolveApiUrl } from '../../utils/apiClient.ts';
+import {
+  getLocalGovernanceOverview,
+  type GovernanceOverview,
+} from '../../services/localGovernanceService.ts';
+import { apiRequest, isServerUnavailableResult, resolveApiUrl, shouldUseLocalMode } from '../../utils/apiClient.ts';
 import { CorrectionModal } from '../CorrectionModal.tsx';
 import { ShiftConfirmDialog } from '../ShiftConfirmDialog.tsx';
 import { StatusLabel } from '../StatusLabel.tsx';
@@ -61,6 +65,7 @@ export const DashboardModule: React.FC = () => {
     recordPcEvent,
     setActiveModule,
     activateShiftRoutine,
+    connectionMode,
   } = useLifeSync();
 
   const today = getDhakaDateStr(now);
@@ -102,39 +107,7 @@ export const DashboardModule: React.FC = () => {
     impact: ShiftActivationImpact;
   } | null>(null);
 
-  interface DashboardGovSnapshot {
-    todayEffective: {
-      source: 'temporary' | 'monthly' | 'legacy_assignment' | 'default';
-      effectiveShift: { id: string; name: string; startTime: string; endTime: string; isOvernight: boolean };
-      regularMonthlyShift: { id: string; name: string } | null;
-      activeTempChange: {
-        startDate: string;
-        endDate: string;
-        reason: string;
-        remainingDays: number;
-      } | null;
-      remainingTempDays: number;
-    };
-    shiftLifecycle: {
-      shiftStatus: string;
-      shiftStatusLabel: string;
-      nextShiftWindow: { date: string; shift: { name: string; startTime: string } } | null;
-      countdownToNextFormatted: string;
-    };
-    attendanceSummary: {
-      todayStatus: string;
-      isOnDuty: boolean;
-      dailyWorkingMinutes: number;
-      monthlyWorkingMinutes: number;
-      monthlyRecordsCount: number;
-    };
-    latestReports: {
-      pdf: { id: string; reportType: string; generatedAt: string; fileName: string } | null;
-      xlsx: { id: string; reportType: string; generatedAt: string; fileName: string } | null;
-      totalStored: number;
-    };
-  }
-  const [govSnap, setGovSnap] = useState<DashboardGovSnapshot | null>(null);
+  const [govSnap, setGovSnap] = useState<GovernanceOverview | null>(null);
 
   // Authoritative live Shift Detection, Check-In Gate & Automatic Time Management state
   const shiftState = useMemo(
@@ -151,17 +124,28 @@ export const DashboardModule: React.FC = () => {
 
   useEffect(() => {
     let active = true;
-    apiRequest<DashboardGovSnapshot>('/api/shift-governance/overview')
+    if (connectionMode === 'local' || shouldUseLocalMode()) {
+      setGovSnap(getLocalGovernanceOverview(store));
+      return () => {
+        active = false;
+      };
+    }
+    apiRequest<GovernanceOverview>('/api/shift-governance/overview')
       .then((res) => {
-        if (active && res.ok && res.data) setGovSnap(res.data);
+        if (!active) return;
+        if (isServerUnavailableResult(res)) {
+          setGovSnap(getLocalGovernanceOverview(store));
+        } else if (res.ok && res.data) {
+          setGovSnap(res.data);
+        }
       })
       .catch(() => {
-        // keep last snapshot
+        if (active) setGovSnap(getLocalGovernanceOverview(store));
       });
     return () => {
       active = false;
     };
-  }, [store.attendanceRecords.length, store.lastUpdatedIso, selectedShiftId]);
+  }, [connectionMode, store, selectedShiftId]);
 
   // Check active overnight shift from yesterday if today has no record yet
   const openOvernightRecord = store.attendanceRecords.find(
@@ -342,24 +326,29 @@ export const DashboardModule: React.FC = () => {
   };
 
   const handleShiftSwitch = async (newShiftId: string, confirmReplaceActive?: boolean) => {
-    const res = await activateShiftRoutine({
-      startDate: today,
-      endDate: today,
-      shiftId: newShiftId,
-      reason: 'Switched on Dashboard',
-      confirmReplaceActive,
-    });
-    if (res.requiresConfirmation) {
-      const target = store.shifts.find((s) => s.id === newShiftId);
-      setPendingShiftConfirm({
+    setActionError(null);
+    try {
+      const res = await activateShiftRoutine({
+        startDate: today,
+        endDate: today,
         shiftId: newShiftId,
-        shiftName: target?.name ?? newShiftId,
-        impact: res.impact,
+        reason: 'Switched on Dashboard',
+        confirmReplaceActive,
       });
-      return;
+      if (res.requiresConfirmation) {
+        const target = store.shifts.find((s) => s.id === newShiftId);
+        setPendingShiftConfirm({
+          shiftId: newShiftId,
+          shiftName: target?.name ?? newShiftId,
+          impact: res.impact,
+        });
+        return;
+      }
+      setPendingShiftConfirm(null);
+      setSelectedShiftId(newShiftId);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Could not switch shift');
     }
-    setPendingShiftConfirm(null);
-    setSelectedShiftId(newShiftId);
   };
 
   return (

@@ -19,7 +19,6 @@ import {
   Volume2,
   X,
   Mail,
-  LogIn,
   LogOut,
   UserCircle2,
 } from 'lucide-react';
@@ -27,7 +26,6 @@ import { useAuth } from '../context/AuthContext.tsx';
 import { useLifeSync } from '../context/LifeSyncContext.tsx';
 import type { ModuleId } from '../types/lifesync.ts';
 import { formatDhakaClock, formatIsoToDhaka12h } from '../utils/dhakaTime.ts';
-import { AuthModal } from './AuthModal.tsx';
 import { OfflineIndicator } from './OfflineIndicator.tsx';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 
@@ -97,7 +95,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
     snoozeRingingAlarm,
     updateStore,
   } = useLifeSync();
-  const { user, openAuthModal, signOut } = useAuth();
+  const { user, signOut } = useAuth();
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notifDrawerOpen, setNotifDrawerOpen] = useState(false);
@@ -160,7 +158,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
         </nav>
 
         <div className="p-4 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 space-y-2.5">
-          {user ? (
+          {user && (
             <div className="space-y-2">
               <div className="min-w-0">
                 <p className="font-medium text-slate-800 dark:text-slate-200 truncate">{user.name}</p>
@@ -175,15 +173,6 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
                 <span>Sign Out</span>
               </button>
             </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => openAuthModal('signin')}
-              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 font-medium"
-            >
-              <LogIn className="w-3.5 h-3.5" />
-              <span>Sign In / Sign Up</span>
-            </button>
           )}
           <p className="truncate">Asia/Dhaka · Local Persistent</p>
         </div>
@@ -237,7 +226,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
               ))}
             </nav>
             <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-2 text-xs">
-              {user ? (
+              {user && (
                 <>
                   <div className="min-w-0">
                     <p className="font-semibold text-slate-800 dark:text-slate-200 truncate">{user.name}</p>
@@ -255,18 +244,6 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
                     <span>Sign Out / Logout</span>
                   </button>
                 </>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMobileMenuOpen(false);
-                    openAuthModal('signin');
-                  }}
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-blue-600 text-white font-semibold"
-                >
-                  <LogIn className="w-3.5 h-3.5" />
-                  <span>Sign In / Create Account</span>
-                </button>
               )}
             </div>
           </aside>
@@ -304,7 +281,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
 
             <PWAInstallButton />
 
-            {user ? (
+            {user && (
               <div className="flex items-center gap-1.5">
                 <div
                   className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-xs font-medium text-emerald-800 dark:text-emerald-200 whitespace-nowrap"
@@ -324,15 +301,6 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
                   <span>Logout</span>
                 </button>
               </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => openAuthModal('signin')}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
-              >
-                <LogIn className="w-3.5 h-3.5" />
-                <span>Sign In</span>
-              </button>
             )}
 
             <button
@@ -484,7 +452,6 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
         {/* Viewport Body */}
         <main className="flex-1 p-4 sm:p-6 max-w-[1360px] w-full mx-auto">{children}</main>
       </div>
-      <AuthModal />
       <OfflineIndicator />
     </div>
   );

@@ -1,6 +1,16 @@
 const SERVER_URL_STORAGE_KEY = 'lifesync_server_url';
 export const SERVER_URL_CHANGED_EVENT = 'lifesync:server-url-changed';
 
+let inMemoryAuthToken: string | null = null;
+
+export function setInMemoryAuthToken(token: string | null): void {
+  inMemoryAuthToken = token;
+}
+
+export function getInMemoryAuthToken(): string | null {
+  return inMemoryAuthToken;
+}
+
 export interface ApiRequestOptions extends Omit<RequestInit, 'headers'> {
   headers?: Record<string, string>;
   token?: string | null;
@@ -50,7 +60,7 @@ export function setApiBaseUrl(raw: string): { ok: boolean; value: string; error?
     return {
       ok: false,
       value: '',
-      error: 'Enter a valid server URL like https://your-lifesync-server.com.',
+      error: 'Enter a valid server URL.',
     };
   }
   try {
@@ -59,7 +69,7 @@ export function setApiBaseUrl(raw: string): { ok: boolean; value: string; error?
       window.dispatchEvent(new CustomEvent(SERVER_URL_CHANGED_EVENT, { detail: normalized }));
     }
   } catch {
-    return { ok: false, value: '', error: 'Could not save server URL on this device.' };
+    return { ok: false, value: '', error: 'Could not save setting on this device.' };
   }
   return { ok: true, value: normalized };
 }
@@ -81,17 +91,42 @@ export function isLikelyStaticApkShell(): boolean {
   return false;
 }
 
+export function shouldUseLocalMode(): boolean {
+  return isLikelyStaticApkShell() && !getApiBaseUrl();
+}
+
+export function isServerUnavailableResult(res: {
+  ok?: boolean;
+  status: number;
+  isHtmlResponse?: boolean;
+}): boolean {
+  if (res.isHtmlResponse) return true;
+  if (!getApiBaseUrl() && (res.status === 0 || res.status === 404)) {
+    return true;
+  }
+  return false;
+}
+
 export async function apiRequest<T = unknown>(
   path: string,
   options: ApiRequestOptions = {},
 ): Promise<{ ok: boolean; status: number; data?: T; error?: string; isHtmlResponse?: boolean }> {
   const { token, timeoutMs = 15000, headers = {}, ...rest } = options;
 
+  if (shouldUseLocalMode()) {
+    return {
+      ok: false,
+      status: 0,
+      isHtmlResponse: true,
+      error: 'Running in on-device offline mode.',
+    };
+  }
+
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return {
       ok: false,
       status: 0,
-      error: 'No internet connection detected. Please turn on mobile data or Wi-Fi and try again.',
+      error: 'No internet connection detected. Please check your connection and try again.',
     };
   }
 
@@ -101,18 +136,21 @@ export async function apiRequest<T = unknown>(
 
   const reqHeaders: Record<string, string> = {
     Accept: 'application/json',
+    'X-Requested-With': 'LifeSync',
     ...headers,
   };
   if (rest.body !== undefined && !reqHeaders['Content-Type']) {
     reqHeaders['Content-Type'] = 'application/json';
   }
-  if (token) {
-    reqHeaders.Authorization = `Bearer ${token}`;
+  const effectiveToken = token !== undefined ? token : inMemoryAuthToken;
+  if (effectiveToken && !effectiveToken.startsWith('local_')) {
+    reqHeaders.Authorization = `Bearer ${effectiveToken}`;
   }
 
   try {
     const res = await fetch(url, {
       ...rest,
+      credentials: 'include',
       headers: reqHeaders,
       signal: controller.signal,
     });
@@ -140,8 +178,7 @@ export async function apiRequest<T = unknown>(
         ok: false,
         status: res.status,
         isHtmlResponse: true,
-        error:
-          'No live LifeSync server responded at this address (received a web page instead of API data). Enter your live HTTPS server URL to sync and sign in.',
+        error: 'Backend server unavailable in this environment.',
       };
     }
 
@@ -150,7 +187,7 @@ export async function apiRequest<T = unknown>(
         return { ok: false, status: res.status, error: parsed.error };
       }
       if (res.status === 404) {
-        return { ok: false, status: res.status, error: 'Server endpoint not found (404). Make sure the server is running and updated.' };
+        return { ok: false, status: res.status, error: 'Endpoint not found (404).' };
       }
       if (res.status >= 500) {
         return { ok: false, status: res.status, error: 'Server error. Please wait a moment and try again.' };
@@ -163,7 +200,7 @@ export async function apiRequest<T = unknown>(
         ok: false,
         status: res.status,
         isHtmlResponse: true,
-        error: 'Unexpected non-JSON response from server. Check your server URL and try again.',
+        error: 'Unexpected non-JSON response from server.',
       };
     }
 
@@ -173,14 +210,13 @@ export async function apiRequest<T = unknown>(
       return {
         ok: false,
         status: 0,
-        error: 'Connection timed out. Please check your phone network and try again.',
+        error: 'Request timed out. Please try again.',
       };
     }
     return {
       ok: false,
       status: 0,
-      error:
-        'Unable to connect to the LifeSync server. Check your internet connection or configure your live Server URL.',
+      error: 'Unable to connect to LifeSync server. Please try again.',
     };
   } finally {
     clearTimeout(timer);

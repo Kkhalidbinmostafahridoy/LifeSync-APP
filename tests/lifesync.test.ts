@@ -1024,4 +1024,285 @@ test('Autonomous Daily Routine Engine detects active shift, evaluates free time 
   assert.ok(confirmedSync.store.dailySchedules.some((b) => b.isCompleted));
 });
 
+test('localAuthService pure-JS fallback matches WebCrypto PBKDF2 and handles signup/signin cleanly', async () => {
+  const { derivePasswordHash, localSignIn, localSignUp } = await import(
+    '../src/services/localAuthService.ts'
+  );
+  const { isServerUnavailableResult, normalizeServerOrigin } = await import(
+    '../src/utils/apiClient.ts'
+  );
+
+  // Verify normalizeServerOrigin and isServerUnavailableResult
+  assert.equal(normalizeServerOrigin('https://example.com/app/'), 'https://example.com');
+  assert.equal(normalizeServerOrigin('localhost'), 'https://localhost');
+  assert.equal(normalizeServerOrigin('invalid'), null);
+  assert.equal(isServerUnavailableResult({ status: 404 }), true);
+  assert.equal(isServerUnavailableResult({ status: 401 }), false);
+  assert.equal(isServerUnavailableResult({ status: 200, isHtmlResponse: true }), true);
+
+  // Verify pure-JS PBKDF2 produces identical hash to WebCrypto PBKDF2-HMAC-SHA256
+  const salt = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+  const nativeHash = await derivePasswordHash('Secret#123', salt, 1000);
+  const origCrypto = globalThis.crypto;
+  Object.defineProperty(globalThis, 'crypto', {
+    value: { getRandomValues: origCrypto.getRandomValues.bind(origCrypto) },
+    configurable: true,
+  });
+  try {
+    const fallbackHash = await derivePasswordHash('Secret#123', salt, 1000);
+    assert.equal(fallbackHash, nativeHash);
+  } finally {
+    Object.defineProperty(globalThis, 'crypto', { value: origCrypto, configurable: true });
+  }
+
+  // Mock localStorage in globalThis for localSignUp / localSignIn round-trip
+  const mem = new Map<string, string>();
+  const mockStorage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => mem.set(k, v),
+    removeItem: (k: string) => mem.delete(k),
+    clear: () => mem.clear(),
+    key: (i: number) => Array.from(mem.keys())[i] ?? null,
+    get length() {
+      return mem.size;
+    },
+  };
+  Object.defineProperty(globalThis, 'localStorage', { value: mockStorage, configurable: true });
+
+  try {
+    const signUpOk = await localSignUp({
+      name: 'Test User',
+      email: 'testuser@lifesync.local',
+      password: 'password123',
+    });
+    assert.equal(signUpOk.ok, true);
+    assert.ok(signUpOk.token?.startsWith('local_'));
+
+    const dup = await localSignUp({
+      name: 'Test User',
+      email: 'testuser@lifesync.local',
+      password: 'password123',
+    });
+    assert.equal(dup.ok, false);
+
+    const wrongPass = await localSignIn({
+      email: 'testuser@lifesync.local',
+      password: 'wrongpassword',
+    });
+    assert.equal(wrongPass.ok, false);
+
+    const signInOk = await localSignIn({
+      email: 'testuser@lifesync.local',
+      password: 'password123',
+    });
+    assert.equal(signInOk.ok, true);
+    assert.equal(signInOk.user?.email, 'testuser@lifesync.local');
+  } finally {
+    mem.clear();
+  }
+});
+
+test('localGovernanceService enforces 1st-5th day monthly lock, temp overrides, overlap prevention, and auto-restore', async () => {
+  const {
+    cancelLocalTemporaryShiftChange,
+    createLocalTemporaryShiftChange,
+    getLocalGovernanceOverview,
+    saveLocalMonthlyShiftAssignment,
+  } = await import('../src/services/localGovernanceService.ts');
+
+  const mem = new Map<string, string>();
+  const mockStorage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => mem.set(k, v),
+    removeItem: (k: string) => mem.delete(k),
+    clear: () => mem.clear(),
+    key: (i: number) => Array.from(mem.keys())[i] ?? null,
+    get length() {
+      return mem.size;
+    },
+  };
+  Object.defineProperty(globalThis, 'localStorage', { value: mockStorage, configurable: true });
+
+  try {
+    const base = createBaseStore();
+    // Day 3 of April 2026 -> window OPEN
+    const apr3 = new Date('2026-04-03T06:00:00.000Z');
+    const assigned = saveLocalMonthlyShiftAssignment(
+      base,
+      {
+        employeeId: 'emp_primary',
+        monthKey: '2026-04',
+        shiftId: morning.id,
+        actor: 'Admin',
+        notes: 'April regular',
+      },
+      apr3,
+    );
+    assert.equal(assigned.ok, true);
+
+    // Day 10 of April 2026 -> window LOCKED
+    const apr10 = new Date('2026-04-10T06:00:00.000Z');
+    const blocked = saveLocalMonthlyShiftAssignment(
+      base,
+      {
+        employeeId: 'emp_primary',
+        monthKey: '2026-04',
+        shiftId: evening.id,
+        actor: 'Admin',
+      },
+      apr10,
+    );
+    assert.equal(blocked.ok, false);
+
+    // Create temporary Evening override April 16-18
+    const temp = createLocalTemporaryShiftChange(
+      base,
+      {
+        employeeId: 'emp_primary',
+        temporaryShiftId: evening.id,
+        startDate: '2026-04-16',
+        endDate: '2026-04-18',
+        reason: 'Support cover',
+        approvedBy: 'Admin',
+      },
+      apr10,
+    );
+    assert.equal(temp.ok, true);
+
+    // Overlapping temp change blocked
+    const overlap = createLocalTemporaryShiftChange(
+      base,
+      {
+        employeeId: 'emp_primary',
+        temporaryShiftId: night.id,
+        startDate: '2026-04-17',
+        endDate: '2026-04-20',
+        reason: 'Overlap test',
+        approvedBy: 'Admin',
+      },
+      apr10,
+    );
+    assert.equal(overlap.ok, false);
+
+    // Effective shift on April 17 is Evening, on April 19 auto-restores Morning
+    const ovDuring = getLocalGovernanceOverview(base, new Date('2026-04-17T06:00:00.000Z'));
+    assert.equal(ovDuring.todayEffective.effectiveShift.id, evening.id);
+    assert.equal(ovDuring.todayEffective.remainingTempDays, 2);
+
+    const ovAfter = getLocalGovernanceOverview(base, new Date('2026-04-19T06:00:00.000Z'));
+    assert.equal(ovAfter.todayEffective.effectiveShift.id, morning.id);
+
+    // Cancel active check
+    const created2 = createLocalTemporaryShiftChange(
+      base,
+      {
+        employeeId: 'emp_primary',
+        temporaryShiftId: night.id,
+        startDate: '2026-04-22',
+        endDate: '2026-04-23',
+        reason: 'Night maintenance',
+        approvedBy: 'Admin',
+      },
+      new Date('2026-04-22T06:00:00.000Z'),
+    );
+    assert.equal(created2.ok, true);
+    const cancelled = cancelLocalTemporaryShiftChange(
+      base,
+      created2.tempChange!.id,
+      'Admin',
+      'Resolved early',
+      new Date('2026-04-22T08:00:00.000Z'),
+    );
+    assert.equal(cancelled.ok, true);
+    const ovCancelled = getLocalGovernanceOverview(base, new Date('2026-04-22T08:00:00.000Z'));
+    assert.equal(ovCancelled.todayEffective.effectiveShift.id, morning.id);
+  } finally {
+    mem.clear();
+  }
+});
+
+test('LIFE_QUOTES includes all 30 exact English quotes and cycles continuously 1 -> 30 -> 1', async () => {
+  const { LIFE_QUOTES, getNextQuoteIndex } = await import('../src/constants/lifeQuotes.ts');
+  assert.equal(LIFE_QUOTES.length, 30);
+  assert.equal(new Set(LIFE_QUOTES).size, 30);
+  assert.equal(LIFE_QUOTES[0], 'Life is a journey, not a destination.');
+  assert.equal(LIFE_QUOTES[5], "Your future begins with today's choices.");
+  assert.equal(LIFE_QUOTES[29], 'Live with purpose, grow with passion.');
+
+  let idx = 0;
+  const visited: number[] = [];
+  for (let step = 0; step < 60; step += 1) {
+    visited.push(idx);
+    idx = getNextQuoteIndex(idx);
+  }
+  assert.equal(idx, 0);
+  assert.deepEqual(
+    visited.slice(0, 30),
+    Array.from({ length: 30 }, (_, i) => i),
+  );
+  assert.deepEqual(
+    visited.slice(30, 60),
+    Array.from({ length: 30 }, (_, i) => i),
+  );
+});
+
+test('SQLite RelationalStore persists users with status, blocks case-insensitive duplicate emails, and verifies bcrypt hashes', async () => {
+  const bcrypt = (await import('bcryptjs')).default;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lifesync-auth-test-'));
+  const rs = new RelationalStore(tmpDir);
+  try {
+    const hash = await bcrypt.hash('StrongPass123', 10);
+    const createdAt = new Date().toISOString();
+    rs.createUser({
+      id: 'usr_1',
+      name: 'Alice Rahman',
+      email: 'Alice@Example.COM',
+      passwordHash: hash,
+      createdAt,
+      status: 'active',
+    });
+
+    const found = rs.findUserByEmail('  alice@example.com ');
+    assert.ok(found);
+    assert.equal(found.id, 'usr_1');
+    assert.equal(found.email, 'alice@example.com');
+    assert.equal(found.status, 'active');
+    assert.equal(await bcrypt.compare('StrongPass123', found.password_hash), true);
+    assert.equal(await bcrypt.compare('WrongPass123', found.password_hash), false);
+
+    assert.throws(() => {
+      rs.createUser({
+        id: 'usr_2',
+        name: 'Duplicate Alice',
+        email: 'ALICE@example.com',
+        passwordHash: hash,
+        createdAt,
+      });
+    });
+
+    // Session & account persist across fresh RelationalStore instance (simulated server restart)
+    const expiresAt = new Date(Date.now() + 60_000).toISOString();
+    rs.createSession({
+      tokenHash: 'tok_hash_123',
+      userId: 'usr_1',
+      createdAt,
+      expiresAt,
+    });
+
+    const reopened = new RelationalStore(tmpDir);
+    const persistedUser = reopened.findUserByEmail('alice@example.com');
+    assert.ok(persistedUser);
+    assert.equal(persistedUser.name, 'Alice Rahman');
+    const sessionUser = reopened.getSessionUser('tok_hash_123', new Date().toISOString());
+    assert.ok(sessionUser);
+    assert.equal(sessionUser.status, 'active');
+    reopened.deleteSession('tok_hash_123');
+    assert.equal(reopened.getSessionUser('tok_hash_123', new Date().toISOString()), undefined);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
+
 

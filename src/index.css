@@ -38,3 +38,139 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(148, 163, 184, 0.55);
 }
+
+/* LifeSync 3D Authentication Stage Animations (Compositor-Only transform & opacity) */
+.lifesync-3d-stage {
+  perspective: 1100px;
+  transform-style: preserve-3d;
+}
+
+.lifesync-3d-preserve {
+  transform-style: preserve-3d;
+}
+
+@keyframes quoteAscend3D {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 92px, -130px) rotateX(24deg) scale(0.92);
+  }
+  18% {
+    opacity: 1;
+    transform: translate3d(0, 12px, 22px) rotateX(3deg) scale(1);
+  }
+  52% {
+    opacity: 1;
+    transform: translate3d(0, -6px, 34px) rotateX(-1deg) scale(1.015);
+  }
+  82% {
+    opacity: 1;
+    transform: translate3d(0, -28px, 14px) rotateX(-6deg) scale(0.99);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -104px, -140px) rotateX(-24deg) scale(0.91);
+  }
+}
+
+.lifesync-quote-ascend {
+  animation: quoteAscend3D 4.8s cubic-bezier(0.25, 0.1, 0.25, 1) forwards;
+  will-change: transform, opacity;
+  backface-visibility: hidden;
+}
+
+@keyframes lifesyncFloat3D {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotateX(18deg) rotateY(-18deg) rotateZ(0deg);
+  }
+  50% {
+    transform: translate3d(0, -16px, 28px) rotateX(24deg) rotateY(14deg) rotateZ(8deg);
+  }
+}
+
+@keyframes lifesyncOrbitSlow {
+  0% {
+    transform: rotateX(68deg) rotateY(-16deg) rotateZ(0deg);
+  }
+  100% {
+    transform: rotateX(68deg) rotateY(-16deg) rotateZ(360deg);
+  }
+}
+
+@keyframes lifesyncOrbitReverse {
+  0% {
+    transform: rotateX(62deg) rotateY(22deg) rotateZ(360deg);
+  }
+  100% {
+    transform: rotateX(62deg) rotateY(22deg) rotateZ(0deg);
+  }
+}
+
+@keyframes lifesyncParticleDrift {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 28px, 0) scale(0.8);
+  }
+  20% {
+    opacity: 0.75;
+  }
+  80% {
+    opacity: 0.55;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -76px, 24px) scale(1.1);
+  }
+}
+
+.lifesync-float-3d {
+  animation: lifesyncFloat3D 11s ease-in-out infinite;
+  will-change: transform;
+}
+
+.lifesync-orbit-slow {
+  animation: lifesyncOrbitSlow 28s linear infinite;
+  will-change: transform;
+}
+
+.lifesync-orbit-reverse {
+  animation: lifesyncOrbitReverse 36s linear infinite;
+  will-change: transform;
+}
+
+.lifesync-particle {
+  animation-name: lifesyncParticleDrift;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+  will-change: transform, opacity;
+}
+
+@keyframes authModalPopIn {
+  0% {
+    opacity: 0;
+    transform: scale(0.95) translate3d(0, 12px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translate3d(0, 0, 0);
+  }
+}
+
+.lifesync-modal-pop {
+  animation: authModalPopIn 220ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lifesync-quote-ascend,
+  .lifesync-float-3d,
+  .lifesync-orbit-slow,
+  .lifesync-orbit-reverse,
+  .lifesync-particle,
+  .lifesync-modal-pop {
+    animation: none !important;
+    transition: none !important;
+    transform: none !important;
+    opacity: 1 !important;
+  }
+}
+

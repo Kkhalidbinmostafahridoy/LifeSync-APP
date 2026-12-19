@@ -13,7 +13,7 @@ import { computeMonthlyAttendanceSummary } from '../../services/attendanceEngine
 import { exportMonthlyExcelReport, exportMonthlyPdfReport } from '../../services/exportService.ts';
 import type { GeneratedReportRecord } from '../../services/shiftGovernance.ts';
 import type { FinePolicy } from '../../types/lifesync.ts';
-import { apiRequest, resolveApiUrl } from '../../utils/apiClient.ts';
+import { apiRequest, isServerUnavailableResult, resolveApiUrl, shouldUseLocalMode } from '../../utils/apiClient.ts';
 import { formatDuration, formatIsoToDhaka12h, getDhakaParts } from '../../utils/dhakaTime.ts';
 
 interface SqliteBackupEntry {
@@ -40,14 +40,23 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function safePositiveNumber(raw: string, fallback = 0): number {
+  const num = Number(raw);
+  return Number.isFinite(num) && num >= 0 ? num : fallback;
+}
+
 export const ReportsModule: React.FC = () => {
-  const { store, updateStore } = useLifeSync();
+  const { store, updateStore, connectionMode } = useLifeSync();
   const { year: curY, month: curM } = getDhakaParts();
   const [monthValue, setMonthValue] = useState(
     `${curY}-${String(curM).padStart(2, '0')}`,
   );
   const [showPolicyEditor, setShowPolicyEditor] = useState(false);
   const [policyDraft, setPolicyDraft] = useState<FinePolicy>(store.settings.finePolicy);
+
+  useEffect(() => {
+    setPolicyDraft(store.settings.finePolicy);
+  }, [store.settings.finePolicy]);
 
   const [latestByType, setLatestByType] = useState<
     Record<string, { pdf: GeneratedReportRecord | null; xlsx: GeneratedReportRecord | null }>
@@ -57,9 +66,32 @@ export const ReportsModule: React.FC = () => {
   const [backupBusy, setBackupBusy] = useState(false);
   const [hubNotice, setHubNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  const [selYear, selMonth] = monthValue.split('-').map(Number);
+  const [parsedYear, parsedMonth] = monthValue.split('-').map(Number);
+  const selYear = Number.isFinite(parsedYear) && parsedYear > 2000 ? parsedYear : curY;
+  const selMonth = Number.isFinite(parsedMonth) && parsedMonth >= 1 && parsedMonth <= 12 ? parsedMonth : curM;
+
+  const summary = useMemo(
+    () =>
+      computeMonthlyAttendanceSummary({
+        year: selYear,
+        month1Based: selMonth,
+        records: store.attendanceRecords,
+        shifts: store.shifts,
+        assignments: store.shiftAssignments,
+        holidays: store.holidays,
+        weekendSettings: store.weekendSettings,
+        leaveRecords: store.leaveRecords,
+        specialWorkDays: store.specialWorkDays,
+        defaultShiftId: store.settings.defaultShiftId,
+        finePolicy: store.settings.finePolicy,
+      }),
+    [selYear, selMonth, store],
+  );
 
   const loadHub = useCallback(async () => {
+    if (connectionMode === 'local' || shouldUseLocalMode()) {
+      return;
+    }
     try {
       const [rptRes, bakRes] = await Promise.all([
         apiRequest<{
@@ -76,14 +108,37 @@ export const ReportsModule: React.FC = () => {
     } catch {
       // keep existing UI state
     }
-  }, []);
+  }, [connectionMode]);
 
   useEffect(() => {
     void loadHub();
   }, [loadHub]);
 
+  const exportOnDevicePair = () => {
+    exportMonthlyExcelReport({
+      summary,
+      records: store.attendanceRecords,
+      shifts: store.shifts,
+      corrections: store.attendanceCorrections,
+    });
+    exportMonthlyPdfReport({
+      summary,
+      records: store.attendanceRecords,
+      shifts: store.shifts,
+      userName: store.settings.userName,
+    });
+    setHubNotice({
+      type: 'ok',
+      text: `Exported Excel (.xlsx) and PDF attendance report directly on this device for ${monthValue}.`,
+    });
+  };
+
   const generateServerReport = async (reportType: string) => {
     setHubNotice(null);
+    if (connectionMode === 'local' || shouldUseLocalMode()) {
+      exportOnDevicePair();
+      return;
+    }
     setBusyType(reportType);
     try {
       const periodKey =
@@ -96,6 +151,10 @@ export const ReportsModule: React.FC = () => {
           actor: store.settings.userName || 'Manual',
         }),
       });
+      if (isServerUnavailableResult(res)) {
+        exportOnDevicePair();
+        return;
+      }
       if (!res.ok) {
         setHubNotice({ type: 'err', text: res.error || 'Failed to generate report files.' });
       } else {
@@ -115,14 +174,37 @@ export const ReportsModule: React.FC = () => {
     }
   };
 
+  const downloadOnDeviceBackup = () => {
+    const json = JSON.stringify(store, null, 2);
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `LifeSync_Device_Backup_${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setHubNotice({
+      type: 'ok',
+      text: `Downloaded full LifeSync JSON backup (${formatBytes(blob.size)}) cleanly on this device.`,
+    });
+  };
+
   const triggerSqliteBackup = async () => {
     setHubNotice(null);
+    if (connectionMode === 'local' || shouldUseLocalMode()) {
+      downloadOnDeviceBackup();
+      return;
+    }
     setBackupBusy(true);
     try {
       const res = await apiRequest<{ backup?: SqliteBackupEntry }>('/api/backups/sqlite/create', {
         method: 'POST',
         body: JSON.stringify({ reason: 'manual' }),
       });
+      if (isServerUnavailableResult(res)) {
+        downloadOnDeviceBackup();
+        return;
+      }
       if (!res.ok) {
         setHubNotice({ type: 'err', text: res.error || 'Backup failed.' });
       } else if (res.data?.backup) {
@@ -133,29 +215,11 @@ export const ReportsModule: React.FC = () => {
       }
       await loadHub();
     } catch {
-      setHubNotice({ type: 'err', text: 'Could not create SQLite backup.' });
+      setHubNotice({ type: 'err', text: 'Could not create backup.' });
     } finally {
       setBackupBusy(false);
     }
   };
-
-  const summary = useMemo(
-    () =>
-      computeMonthlyAttendanceSummary({
-        year: selYear,
-        month1Based: selMonth,
-        records: store.attendanceRecords,
-        shifts: store.shifts,
-        assignments: store.shiftAssignments,
-        holidays: store.holidays,
-        weekendSettings: store.weekendSettings,
-        leaveRecords: store.leaveRecords,
-        specialWorkDays: store.specialWorkDays,
-        defaultShiftId: store.settings.defaultShiftId,
-        finePolicy: store.settings.finePolicy,
-      }),
-    [selYear, selMonth, store],
-  );
 
   const saveFinePolicy = (e: React.FormEvent) => {
     e.preventDefault();
@@ -414,7 +478,7 @@ export const ReportsModule: React.FC = () => {
                 min={0}
                 value={policyDraft.latePerMinuteRate}
                 onChange={(e) =>
-                  setPolicyDraft({ ...policyDraft, latePerMinuteRate: Number(e.target.value) })
+                  setPolicyDraft({ ...policyDraft, latePerMinuteRate: safePositiveNumber(e.target.value) })
                 }
                 className="w-full px-3 py-2 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
               />
@@ -426,7 +490,7 @@ export const ReportsModule: React.FC = () => {
                 min={0}
                 value={policyDraft.flatLateAfterMinutes}
                 onChange={(e) =>
-                  setPolicyDraft({ ...policyDraft, flatLateAfterMinutes: Number(e.target.value) })
+                  setPolicyDraft({ ...policyDraft, flatLateAfterMinutes: safePositiveNumber(e.target.value) })
                 }
                 className="w-full px-3 py-2 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
               />
@@ -439,7 +503,7 @@ export const ReportsModule: React.FC = () => {
                 min={0}
                 value={policyDraft.flatLateAmount}
                 onChange={(e) =>
-                  setPolicyDraft({ ...policyDraft, flatLateAmount: Number(e.target.value) })
+                  setPolicyDraft({ ...policyDraft, flatLateAmount: safePositiveNumber(e.target.value) })
                 }
                 className="w-full px-3 py-2 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
               />
@@ -452,7 +516,7 @@ export const ReportsModule: React.FC = () => {
                 min={0}
                 value={policyDraft.missingCheckInPenalty}
                 onChange={(e) =>
-                  setPolicyDraft({ ...policyDraft, missingCheckInPenalty: Number(e.target.value) })
+                  setPolicyDraft({ ...policyDraft, missingCheckInPenalty: safePositiveNumber(e.target.value) })
                 }
                 className="w-full px-3 py-2 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
               />
@@ -465,7 +529,7 @@ export const ReportsModule: React.FC = () => {
                 min={0}
                 value={policyDraft.missingCheckOutPenalty}
                 onChange={(e) =>
-                  setPolicyDraft({ ...policyDraft, missingCheckOutPenalty: Number(e.target.value) })
+                  setPolicyDraft({ ...policyDraft, missingCheckOutPenalty: safePositiveNumber(e.target.value) })
                 }
                 className="w-full px-3 py-2 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
               />
@@ -478,7 +542,7 @@ export const ReportsModule: React.FC = () => {
                 min={0}
                 value={policyDraft.deficitPerHourRate}
                 onChange={(e) =>
-                  setPolicyDraft({ ...policyDraft, deficitPerHourRate: Number(e.target.value) })
+                  setPolicyDraft({ ...policyDraft, deficitPerHourRate: safePositiveNumber(e.target.value) })
                 }
                 className="w-full px-3 py-2 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
               />
@@ -491,7 +555,7 @@ export const ReportsModule: React.FC = () => {
                 min={0}
                 value={policyDraft.absentDayPenalty}
                 onChange={(e) =>
-                  setPolicyDraft({ ...policyDraft, absentDayPenalty: Number(e.target.value) })
+                  setPolicyDraft({ ...policyDraft, absentDayPenalty: safePositiveNumber(e.target.value) })
                 }
                 className="w-full px-3 py-2 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
               />

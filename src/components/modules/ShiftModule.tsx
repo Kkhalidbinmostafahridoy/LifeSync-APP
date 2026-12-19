@@ -19,8 +19,15 @@ import type {
   ShiftChangeAuditEntry,
   TemporaryShiftChange,
 } from '../../services/shiftGovernance.ts';
+import {
+  cancelLocalTemporaryShiftChange,
+  createLocalTemporaryShiftChange,
+  getLocalGovernanceOverview,
+  saveLocalMonthlyShiftAssignment,
+  type GovernanceOverview,
+} from '../../services/localGovernanceService.ts';
 import type { Shift } from '../../types/lifesync.ts';
-import { apiRequest } from '../../utils/apiClient.ts';
+import { apiRequest, isServerUnavailableResult, shouldUseLocalMode } from '../../utils/apiClient.ts';
 import {
   addDaysToDateStr,
   formatDuration,
@@ -30,35 +37,8 @@ import {
 } from '../../utils/dhakaTime.ts';
 import { ShiftConfirmDialog } from '../ShiftConfirmDialog.tsx';
 
-interface TempChangeWithRemaining extends TemporaryShiftChange {
-  remainingDays?: number;
-}
-
-interface GovernanceOverview {
-  todayStr: string;
-  monthKey: string;
-  employees: EmployeeRecord[];
-  monthlyAssignments: MonthlyShiftAssignment[];
-  temporaryChanges: TempChangeWithRemaining[];
-  auditLogs: ShiftChangeAuditEntry[];
-  currentMonthWindow: {
-    isOpen: boolean;
-    currentDhakaDate: string;
-    currentMonthKey: string;
-    dayOfMonth: number;
-    reason: string;
-  };
-  todayEffective: {
-    source: string;
-    effectiveShift: Shift;
-    regularMonthlyShift: Shift | null;
-    activeTempChange: TempChangeWithRemaining | null;
-    remainingTempDays: number;
-  };
-}
-
 export const ShiftModule: React.FC = () => {
-  const { store, updateStore, activateShiftRoutine } = useLifeSync();
+  const { store, updateStore, activateShiftRoutine, connectionMode } = useLifeSync();
   const today = getDhakaDateStr();
   const currentMonthKey = today.slice(0, 7);
 
@@ -87,6 +67,8 @@ export const ShiftModule: React.FC = () => {
   const [tempMsg, setTempMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [tempBusy, setTempBusy] = useState(false);
 
+  const [rosterError, setRosterError] = useState<string | null>(null);
+
   // Legacy daily roster confirmation dialog
   const [pendingActivation, setPendingActivation] = useState<{
     startDate: string;
@@ -100,18 +82,31 @@ export const ShiftModule: React.FC = () => {
   const loadGovernance = useCallback(async () => {
     setLoadingGov(true);
     try {
-      const res = await apiRequest<GovernanceOverview>('/api/shift-governance/overview');
-      if (res.ok && res.data) {
-        setOverview(res.data);
-        if (res.data.employees.length > 0 && !res.data.employees.some((e) => e.id === monthlyEmpId)) {
-          setMonthlyEmpId(res.data.employees[0].id);
-          setTempEmpId(res.data.employees[0].id);
+      const applyGov = (gov: GovernanceOverview) => {
+        setOverview(gov);
+        if (gov.employees.length > 0 && !gov.employees.some((e) => e.id === monthlyEmpId)) {
+          setMonthlyEmpId(gov.employees[0].id);
+          setTempEmpId(gov.employees[0].id);
         }
+      };
+
+      if (connectionMode === 'local' || shouldUseLocalMode()) {
+        applyGov(getLocalGovernanceOverview(store));
+        return;
+      }
+
+      const res = await apiRequest<GovernanceOverview>('/api/shift-governance/overview');
+      if (isServerUnavailableResult(res)) {
+        applyGov(getLocalGovernanceOverview(store));
+        return;
+      }
+      if (res.ok && res.data) {
+        applyGov(res.data);
       }
     } finally {
       setLoadingGov(false);
     }
-  }, [monthlyEmpId]);
+  }, [connectionMode, monthlyEmpId, store]);
 
   useEffect(() => {
     void loadGovernance();
@@ -124,16 +119,24 @@ export const ShiftModule: React.FC = () => {
 
   const saveShift = () => {
     if (!shiftDraft) return;
+    const sanitized: Shift = {
+      ...shiftDraft,
+      breakMinutes: Number.isFinite(shiftDraft.breakMinutes) ? Math.max(0, shiftDraft.breakMinutes) : 0,
+      expectedNetMinutes: Number.isFinite(shiftDraft.expectedNetMinutes)
+        ? Math.max(60, shiftDraft.expectedNetMinutes)
+        : 480,
+      graceMinutes: Number.isFinite(shiftDraft.graceMinutes) ? Math.max(0, shiftDraft.graceMinutes) : 0,
+    };
     updateStore((prev) => ({
       ...prev,
-      shifts: prev.shifts.map((s) => (s.id === shiftDraft.id ? shiftDraft : s)),
+      shifts: prev.shifts.map((s) => (s.id === sanitized.id ? sanitized : s)),
       activityLogs: [
         {
           id: `log_${Date.now()}`,
           timestampIso: new Date().toISOString(),
           action: 'SHIFT_UPDATED',
           module: 'shifts',
-          details: `Updated ${shiftDraft.name}: ${shiftDraft.startTime}–${shiftDraft.endTime}, grace ${shiftDraft.graceMinutes}m`,
+          details: `Updated ${sanitized.name}: ${sanitized.startTime}–${sanitized.endTime}, grace ${sanitized.graceMinutes}m`,
         },
         ...prev.activityLogs,
       ],
@@ -147,31 +150,55 @@ export const ShiftModule: React.FC = () => {
     setMonthlyMsg(null);
     setMonthlyBusy(true);
     try {
-      const res = await apiRequest<{ isUpdate?: boolean }>('/api/shift-governance/monthly', {
-        method: 'POST',
-        body: JSON.stringify({
-          employeeId: monthlyEmpId,
-          monthKey: monthlyKey,
-          shiftId: monthlyShiftId,
-          actor: monthlyActor.trim() || 'Admin',
-          notes: monthlyNotes.trim(),
-        }),
-      });
-      if (!res.ok) {
-        setMonthlyMsg({
-          type: 'err',
-          text: res.error || 'Monthly shift assignment is locked for this period.',
-        });
+      const payload = {
+        employeeId: monthlyEmpId,
+        monthKey: monthlyKey,
+        shiftId: monthlyShiftId,
+        actor: monthlyActor.trim() || 'Admin',
+        notes: monthlyNotes.trim(),
+      };
+
+      const runLocalMonthly = () => {
+        const localRes = saveLocalMonthlyShiftAssignment(store, payload);
+        if (!localRes.ok) {
+          setMonthlyMsg({
+            type: 'err',
+            text: localRes.error || 'Monthly shift assignment is locked for this period.',
+          });
+        } else {
+          setMonthlyMsg({
+            type: 'ok',
+            text: `Regular monthly shift ${localRes.isUpdate ? 'updated' : 'assigned'} for ${monthlyKey} (on-device).`,
+          });
+          setMonthlyNotes('');
+        }
+      };
+
+      if (connectionMode === 'local' || shouldUseLocalMode()) {
+        runLocalMonthly();
       } else {
-        setMonthlyMsg({
-          type: 'ok',
-          text: `Regular monthly shift ${res.data?.isUpdate ? 'updated' : 'assigned'} for ${monthlyKey}.`,
+        const res = await apiRequest<{ isUpdate?: boolean }>('/api/shift-governance/monthly', {
+          method: 'POST',
+          body: JSON.stringify(payload),
         });
-        setMonthlyNotes('');
+        if (isServerUnavailableResult(res)) {
+          runLocalMonthly();
+        } else if (!res.ok) {
+          setMonthlyMsg({
+            type: 'err',
+            text: res.error || 'Monthly shift assignment is locked for this period.',
+          });
+        } else {
+          setMonthlyMsg({
+            type: 'ok',
+            text: `Regular monthly shift ${res.data?.isUpdate ? 'updated' : 'assigned'} for ${monthlyKey}.`,
+          });
+          setMonthlyNotes('');
+        }
       }
       await loadGovernance();
     } catch {
-      setMonthlyMsg({ type: 'err', text: 'Could not reach server to save monthly shift.' });
+      setMonthlyMsg({ type: 'err', text: 'Could not save monthly shift assignment.' });
     } finally {
       setMonthlyBusy(false);
     }
@@ -190,29 +217,50 @@ export const ShiftModule: React.FC = () => {
     }
     setTempBusy(true);
     try {
-      const res = await apiRequest('/api/shift-governance/temporary', {
-        method: 'POST',
-        body: JSON.stringify({
-          employeeId: tempEmpId,
-          temporaryShiftId: tempShiftId,
-          startDate: tempStartDate,
-          endDate: tempEndDate,
-          reason: tempReason.trim(),
-          approvedBy: tempApprover.trim() || 'Admin',
-        }),
-      });
-      if (!res.ok) {
-        setTempMsg({ type: 'err', text: res.error || 'Failed to save temporary shift change.' });
+      const payload = {
+        employeeId: tempEmpId,
+        temporaryShiftId: tempShiftId,
+        startDate: tempStartDate,
+        endDate: tempEndDate,
+        reason: tempReason.trim(),
+        approvedBy: tempApprover.trim() || 'Admin',
+      };
+
+      const runLocalTemp = () => {
+        const localRes = createLocalTemporaryShiftChange(store, payload);
+        if (!localRes.ok) {
+          setTempMsg({ type: 'err', text: localRes.error || 'Failed to save temporary shift change.' });
+        } else {
+          setTempMsg({
+            type: 'ok',
+            text: `Temporary shift applied (${tempStartDate} to ${tempEndDate}). Original monthly shift preserved and restores automatically afterward.`,
+          });
+          setTempReason('');
+        }
+      };
+
+      if (connectionMode === 'local' || shouldUseLocalMode()) {
+        runLocalTemp();
       } else {
-        setTempMsg({
-          type: 'ok',
-          text: `Temporary shift applied (${tempStartDate} to ${tempEndDate}). Original monthly shift preserved and restores automatically afterward.`,
+        const res = await apiRequest('/api/shift-governance/temporary', {
+          method: 'POST',
+          body: JSON.stringify(payload),
         });
-        setTempReason('');
+        if (isServerUnavailableResult(res)) {
+          runLocalTemp();
+        } else if (!res.ok) {
+          setTempMsg({ type: 'err', text: res.error || 'Failed to save temporary shift change.' });
+        } else {
+          setTempMsg({
+            type: 'ok',
+            text: `Temporary shift applied (${tempStartDate} to ${tempEndDate}). Original monthly shift preserved and restores automatically afterward.`,
+          });
+          setTempReason('');
+        }
       }
       await loadGovernance();
     } catch {
-      setTempMsg({ type: 'err', text: 'Could not reach server to save temporary shift change.' });
+      setTempMsg({ type: 'err', text: 'Could not save temporary shift change.' });
     } finally {
       setTempBusy(false);
     }
@@ -220,25 +268,42 @@ export const ShiftModule: React.FC = () => {
 
   const cancelTempChange = async (id: string) => {
     setTempMsg(null);
+    const actor = tempApprover.trim() || 'Admin';
+    const reason = 'Cancelled from Temporary Shift Change console — restored regular monthly shift';
     try {
-      const res = await apiRequest(`/api/shift-governance/temporary/${encodeURIComponent(id)}/cancel`, {
-        method: 'POST',
-        body: JSON.stringify({
-          actor: tempApprover.trim() || 'Admin',
-          reason: 'Cancelled from Temporary Shift Change console — restored regular monthly shift',
-        }),
-      });
-      if (!res.ok) {
-        setTempMsg({ type: 'err', text: res.error || 'Could not cancel temporary shift change.' });
+      const runLocalCancel = () => {
+        const localRes = cancelLocalTemporaryShiftChange(store, id, actor, reason);
+        if (!localRes.ok) {
+          setTempMsg({ type: 'err', text: localRes.error || 'Could not cancel temporary shift change.' });
+        } else {
+          setTempMsg({
+            type: 'ok',
+            text: 'Temporary shift cancelled. Regular monthly assigned shift restored automatically.',
+          });
+        }
+      };
+
+      if (connectionMode === 'local' || shouldUseLocalMode()) {
+        runLocalCancel();
       } else {
-        setTempMsg({
-          type: 'ok',
-          text: 'Temporary shift cancelled. Regular monthly assigned shift restored automatically.',
+        const res = await apiRequest(`/api/shift-governance/temporary/${encodeURIComponent(id)}/cancel`, {
+          method: 'POST',
+          body: JSON.stringify({ actor, reason }),
         });
+        if (isServerUnavailableResult(res)) {
+          runLocalCancel();
+        } else if (!res.ok) {
+          setTempMsg({ type: 'err', text: res.error || 'Could not cancel temporary shift change.' });
+        } else {
+          setTempMsg({
+            type: 'ok',
+            text: 'Temporary shift cancelled. Regular monthly assigned shift restored automatically.',
+          });
+        }
       }
       await loadGovernance();
     } catch {
-      setTempMsg({ type: 'err', text: 'Server error while cancelling temporary shift.' });
+      setTempMsg({ type: 'err', text: 'Error while cancelling temporary shift.' });
     }
   };
 
@@ -249,27 +314,32 @@ export const ShiftModule: React.FC = () => {
     reason: string,
     confirmReplaceActive?: boolean,
   ) => {
-    const res = await activateShiftRoutine({
-      startDate,
-      endDate,
-      shiftId,
-      reason,
-      confirmReplaceActive,
-    });
-    const chosen = store.shifts.find((s) => s.id === shiftId);
-    if (res.requiresConfirmation) {
-      setPendingActivation({
+    setRosterError(null);
+    try {
+      const res = await activateShiftRoutine({
         startDate,
         endDate,
         shiftId,
-        shiftName: chosen?.name ?? shiftId,
         reason,
-        impact: res.impact,
+        confirmReplaceActive,
       });
-      return;
+      const chosen = store.shifts.find((s) => s.id === shiftId);
+      if (res.requiresConfirmation) {
+        setPendingActivation({
+          startDate,
+          endDate,
+          shiftId,
+          shiftName: chosen?.name ?? shiftId,
+          reason,
+          impact: res.impact,
+        });
+        return;
+      }
+      setPendingActivation(null);
+      await loadGovernance();
+    } catch (err) {
+      setRosterError(err instanceof Error ? err.message : 'Failed to update roster shift.');
     }
-    setPendingActivation(null);
-    await loadGovernance();
   };
 
   const upcomingDates = Array.from({ length: 14 }, (_, idx) => addDaysToDateStr(today, idx));
@@ -850,6 +920,9 @@ export const ShiftModule: React.FC = () => {
               14-Day Daily Roster
             </h3>
           </div>
+          {rosterError && (
+            <p className="text-xs text-rose-600 dark:text-rose-400 mb-2">{rosterError}</p>
+          )}
           <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
             {upcomingDates.map((d) => {
               const assigned = store.shiftAssignments.find((a) => a.date === d);
@@ -864,7 +937,7 @@ export const ShiftModule: React.FC = () => {
                     value={currentId}
                     onChange={(e) => {
                       const nextId = e.target.value;
-                      runActivation(d, d, nextId, 'Direct roster change');
+                      void runActivation(d, d, nextId, 'Direct roster change');
                     }}
                     className="px-2 py-1 text-xs rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
                   >

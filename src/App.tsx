@@ -1,4 +1,6 @@
 import React from 'react';
+import { AuthLandingPage } from './components/AuthLandingPage.tsx';
+import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { LayoutShell } from './components/LayoutShell.tsx';
 import { AlarmsModule } from './components/modules/AlarmsModule.tsx';
 import { AnalyticsModule } from './components/modules/AnalyticsModule.tsx';
@@ -12,7 +14,7 @@ import { ReportsModule } from './components/modules/ReportsModule.tsx';
 import { SettingsModule } from './components/modules/SettingsModule.tsx';
 import { ShiftModule } from './components/modules/ShiftModule.tsx';
 import { TimeAndTasksModule } from './components/modules/TimeAndTasksModule.tsx';
-import { AuthProvider } from './context/AuthContext.tsx';
+import { AuthProvider, useAuth } from './context/AuthContext.tsx';
 import { LifeSyncProvider, useLifeSync } from './context/LifeSyncContext.tsx';
 
 const ActiveWorkspace: React.FC = () => {
@@ -64,14 +66,40 @@ const ActiveWorkspace: React.FC = () => {
   }
 };
 
+const AuthGate: React.FC = () => {
+  const { user, authLoading } = useAuth();
+
+  if (authLoading) {
+    return (
+      <div className="min-h-screen w-full bg-[#050814] text-slate-300 flex items-center justify-center">
+        <div className="text-center space-y-2">
+          <div className="w-8 h-8 mx-auto rounded-full border-2 border-cyan-400/30 border-t-cyan-400 animate-spin" />
+          <p className="text-xs font-medium tracking-wide text-slate-400">Checking LifeSync session…</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <AuthLandingPage />;
+  }
+
+  return (
+    <LifeSyncProvider>
+      <LayoutShell>
+        <ActiveWorkspace />
+      </LayoutShell>
+    </LifeSyncProvider>
+  );
+};
+
 export default function App() {
   return (
-    <AuthProvider>
-      <LifeSyncProvider>
-        <LayoutShell>
-          <ActiveWorkspace />
-        </LayoutShell>
-      </LifeSyncProvider>
-    </AuthProvider>
+    <ErrorBoundary>
+      <AuthProvider>
+        <AuthGate />
+      </AuthProvider>
+    </ErrorBoundary>
   );
 }
+

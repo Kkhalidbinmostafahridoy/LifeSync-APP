@@ -1,9 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Database, Download, RotateCcw, Save, Server, Trash2, Upload } from 'lucide-react';
-import { useAuth } from '../../context/AuthContext.tsx';
+import { Database, Download, RotateCcw, Save, Trash2, Upload } from 'lucide-react';
 import { useLifeSync } from '../../context/LifeSyncContext.tsx';
 import type { LifeSyncStore } from '../../types/lifesync.ts';
-import { apiRequest } from '../../utils/apiClient.ts';
+import { apiRequest, isServerUnavailableResult, shouldUseLocalMode } from '../../utils/apiClient.ts';
 
 interface BackupEntry {
   name: string;
@@ -11,33 +10,13 @@ interface BackupEntry {
   createdAt: string;
 }
 
+function safeFinite(raw: string, fallback: number, min = 0): number {
+  const n = Number(raw);
+  return Number.isFinite(n) ? Math.max(min, n) : fallback;
+}
+
 export const SettingsModule: React.FC = () => {
   const { store, updateStore, loadDemoData, clearDemoData, restoreSnapshot, connectionMode } = useLifeSync();
-  const { serverUrl, saveServerUrl, checkConnection } = useAuth();
-  const [serverDraft, setServerDraft] = useState(serverUrl);
-  const [serverStatus, setServerStatus] = useState<{ ok: boolean; text: string } | null>(null);
-  const [testingServer, setTestingServer] = useState(false);
-
-  useEffect(() => {
-    setServerDraft(serverUrl);
-  }, [serverUrl]);
-
-  const handleSaveOptionalServer = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setServerStatus(null);
-    const saved = saveServerUrl(serverDraft);
-    if (!saved.ok) {
-      setServerStatus({ ok: false, text: saved.error || 'Enter a valid https:// server URL.' });
-      return;
-    }
-    setTestingServer(true);
-    try {
-      const check = await checkConnection();
-      setServerStatus({ ok: check.ok, text: check.message });
-    } finally {
-      setTestingServer(false);
-    }
-  };
 
   const [userName, setUserName] = useState(store.settings.userName);
   const [commuteMinutes, setCommuteMinutes] = useState(store.settings.commuteMinutes);
@@ -60,10 +39,26 @@ export const SettingsModule: React.FC = () => {
   );
   const [savedNotice, setSavedNotice] = useState(false);
 
+  useEffect(() => {
+    setUserName(store.settings.userName);
+    setCommuteMinutes(store.settings.commuteMinutes);
+    setSleepTargetMinutes(store.settings.sleepTargetMinutes);
+    setPrepMinutes(store.settings.prepMinutes);
+    setNightRecoveryMinutes(store.settings.nightRecoveryMinutes);
+    setDefaultShiftId(store.settings.defaultShiftId);
+    setSoundAlertsEnabled(store.settings.soundAlertsEnabled);
+    setOtEnabled(store.settings.overtimePolicy.enabled);
+    setOtMinThreshold(store.settings.overtimePolicy.minThresholdMinutes);
+    setOtWeekendMult(store.settings.overtimePolicy.weekendMultiplier);
+    setOtHolidayMult(store.settings.overtimePolicy.holidayMultiplier);
+  }, [store.settings]);
+
   const [backups, setBackups] = useState<BackupEntry[]>([]);
+  const [backupNotice, setBackupNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [confirmClearDemo, setConfirmClearDemo] = useState(false);
 
   const refreshBackups = async () => {
+    if (connectionMode === 'local' || shouldUseLocalMode()) return;
     try {
       const res = await apiRequest<{ backups?: BackupEntry[] }>('/api/backups');
       if (res.ok && res.data) {
@@ -75,8 +70,8 @@ export const SettingsModule: React.FC = () => {
   };
 
   useEffect(() => {
-    refreshBackups();
-  }, []);
+    void refreshBackups();
+  }, [connectionMode]);
 
   const saveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -85,17 +80,17 @@ export const SettingsModule: React.FC = () => {
       settings: {
         ...prev.settings,
         userName: userName.trim() || 'Personal Workspace',
-        commuteMinutes,
-        sleepTargetMinutes,
-        prepMinutes,
-        nightRecoveryMinutes,
+        commuteMinutes: Number.isFinite(commuteMinutes) ? Math.max(5, commuteMinutes) : 30,
+        sleepTargetMinutes: Number.isFinite(sleepTargetMinutes) ? Math.max(360, sleepTargetMinutes) : 420,
+        prepMinutes: Number.isFinite(prepMinutes) ? Math.max(15, prepMinutes) : 45,
+        nightRecoveryMinutes: Number.isFinite(nightRecoveryMinutes) ? Math.max(30, nightRecoveryMinutes) : 45,
         defaultShiftId,
         soundAlertsEnabled,
         overtimePolicy: {
           enabled: otEnabled,
-          minThresholdMinutes: otMinThreshold,
-          weekendMultiplier: otWeekendMult,
-          holidayMultiplier: otHolidayMult,
+          minThresholdMinutes: Number.isFinite(otMinThreshold) ? Math.max(0, otMinThreshold) : 15,
+          weekendMultiplier: Number.isFinite(otWeekendMult) ? Math.max(1, otWeekendMult) : 1.5,
+          holidayMultiplier: Number.isFinite(otHolidayMult) ? Math.max(1, otHolidayMult) : 2.0,
         },
       },
     }));
@@ -111,36 +106,74 @@ export const SettingsModule: React.FC = () => {
     a.download = `LifeSync_Backup_${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
+    setBackupNotice({ type: 'ok', text: 'JSON backup downloaded to this device.' });
   };
 
   const createServerBackup = async () => {
-    await apiRequest('/api/backups/create', { method: 'POST' });
-    await refreshBackups();
+    setBackupNotice(null);
+    if (connectionMode === 'local' || shouldUseLocalMode()) {
+      downloadJsonBackup();
+      return;
+    }
+    try {
+      const res = await apiRequest('/api/backups/create', { method: 'POST' });
+      if (isServerUnavailableResult(res)) {
+        downloadJsonBackup();
+        return;
+      }
+      if (!res.ok) {
+        setBackupNotice({ type: 'err', text: res.error || 'Could not create server snapshot.' });
+      } else {
+        setBackupNotice({ type: 'ok', text: 'Server snapshot created successfully.' });
+        await refreshBackups();
+      }
+    } catch {
+      setBackupNotice({ type: 'err', text: 'Failed to create server snapshot.' });
+    }
   };
 
   const restoreServerBackup = async (backupName: string) => {
-    const res = await apiRequest<LifeSyncStore>('/api/backups/restore', {
-      method: 'POST',
-      body: JSON.stringify({ backupName }),
-    });
-    if (res.ok && res.data) {
+    setBackupNotice(null);
+    try {
+      const res = await apiRequest<LifeSyncStore>('/api/backups/restore', {
+        method: 'POST',
+        body: JSON.stringify({ backupName }),
+      });
+      if (!res.ok || !res.data) {
+        setBackupNotice({ type: 'err', text: res.error || 'Could not restore server backup.' });
+        return;
+      }
       await restoreSnapshot(res.data);
+      setBackupNotice({ type: 'ok', text: `Restored backup "${backupName}".` });
+    } catch {
+      setBackupNotice({ type: 'err', text: 'Failed to restore server backup.' });
     }
   };
 
   const handleUploadRestore = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const inputEl = e.target;
+    const file = inputEl.files?.[0];
     if (!file) return;
+    setBackupNotice(null);
     const reader = new FileReader();
     reader.onload = async () => {
       try {
         const parsed = JSON.parse(String(reader.result)) as LifeSyncStore;
-        if (parsed && parsed.shifts && parsed.settings) {
-          await restoreSnapshot(parsed);
+        if (!parsed || !Array.isArray(parsed.shifts) || !parsed.settings) {
+          setBackupNotice({ type: 'err', text: 'Invalid LifeSync backup file format.' });
+          return;
         }
+        await restoreSnapshot(parsed);
+        setBackupNotice({ type: 'ok', text: `Restored backup from "${file.name}".` });
       } catch {
-        // ignore invalid json
+        setBackupNotice({ type: 'err', text: 'Could not read backup file — please choose a valid .json LifeSync backup.' });
+      } finally {
+        inputEl.value = '';
       }
+    };
+    reader.onerror = () => {
+      setBackupNotice({ type: 'err', text: 'Failed to read the selected file.' });
+      inputEl.value = '';
     };
     reader.readAsText(file);
   };
@@ -201,7 +234,7 @@ export const SettingsModule: React.FC = () => {
               min={5}
               max={240}
               value={commuteMinutes}
-              onChange={(e) => setCommuteMinutes(Number(e.target.value))}
+              onChange={(e) => setCommuteMinutes(safeFinite(e.target.value, 30, 5))}
               className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
             />
           </div>
@@ -212,7 +245,7 @@ export const SettingsModule: React.FC = () => {
               min={360}
               max={600}
               value={sleepTargetMinutes}
-              onChange={(e) => setSleepTargetMinutes(Math.max(360, Number(e.target.value)))}
+              onChange={(e) => setSleepTargetMinutes(safeFinite(e.target.value, 420, 360))}
               className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
             />
           </div>
@@ -223,7 +256,7 @@ export const SettingsModule: React.FC = () => {
               min={15}
               max={120}
               value={prepMinutes}
-              onChange={(e) => setPrepMinutes(Number(e.target.value))}
+              onChange={(e) => setPrepMinutes(safeFinite(e.target.value, 45, 15))}
               className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
             />
           </div>
@@ -236,7 +269,7 @@ export const SettingsModule: React.FC = () => {
               min={30}
               max={180}
               value={nightRecoveryMinutes}
-              onChange={(e) => setNightRecoveryMinutes(Number(e.target.value))}
+              onChange={(e) => setNightRecoveryMinutes(safeFinite(e.target.value, 45, 30))}
               className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
             />
           </div>
@@ -260,7 +293,7 @@ export const SettingsModule: React.FC = () => {
                 min={0}
                 max={120}
                 value={otMinThreshold}
-                onChange={(e) => setOtMinThreshold(Number(e.target.value))}
+                onChange={(e) => setOtMinThreshold(safeFinite(e.target.value, 15, 0))}
                 className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
               />
             </div>
@@ -272,7 +305,7 @@ export const SettingsModule: React.FC = () => {
                 min={1}
                 max={3}
                 value={otWeekendMult}
-                onChange={(e) => setOtWeekendMult(Number(e.target.value))}
+                onChange={(e) => setOtWeekendMult(safeFinite(e.target.value, 1.5, 1))}
                 className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
               />
             </div>
@@ -284,7 +317,7 @@ export const SettingsModule: React.FC = () => {
                 min={1}
                 max={3}
                 value={otHolidayMult}
-                onChange={(e) => setOtHolidayMult(Number(e.target.value))}
+                onChange={(e) => setOtHolidayMult(safeFinite(e.target.value, 2.0, 1))}
                 className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
               />
             </div>
@@ -348,6 +381,18 @@ export const SettingsModule: React.FC = () => {
           </div>
         </div>
 
+        {backupNotice && (
+          <p
+            className={`text-xs font-medium ${
+              backupNotice.type === 'ok'
+                ? 'text-emerald-600 dark:text-emerald-400'
+                : 'text-rose-600 dark:text-rose-400'
+            }`}
+          >
+            {backupNotice.text}
+          </p>
+        )}
+
         {backups.length > 0 && (
           <div className="divide-y divide-slate-100 dark:divide-slate-800 border-t border-slate-100 dark:border-slate-800">
             {backups.slice(0, 8).map((b) => (
@@ -369,47 +414,6 @@ export const SettingsModule: React.FC = () => {
               </div>
             ))}
           </div>
-        )}
-      </section>
-
-      {/* Optional Remote Server Sync */}
-      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3">
-        <div className="flex items-start justify-between gap-3">
-          <div className="flex items-start gap-2.5">
-            <Server className="w-4 h-4 text-slate-500 shrink-0 mt-0.5" />
-            <div>
-              <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-                Server Sync (Optional)
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                {connectionMode === 'server'
-                  ? 'Connected to live server database.'
-                  : 'Currently saving directly on this device. Enter a live HTTPS server URL only if you want multi-device sync.'}
-              </p>
-            </div>
-          </div>
-        </div>
-        <form onSubmit={(e) => void handleSaveOptionalServer(e)} className="flex flex-col sm:flex-row gap-2">
-          <input
-            type="text"
-            inputMode="url"
-            value={serverDraft}
-            onChange={(e) => setServerDraft(e.target.value)}
-            placeholder="https://your-lifesync-server.com"
-            className="flex-1 min-w-0 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono"
-          />
-          <button
-            type="submit"
-            disabled={testingServer}
-            className="px-4 py-2 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold shrink-0 disabled:opacity-60"
-          >
-            {testingServer ? 'Testing...' : 'Save & Test'}
-          </button>
-        </form>
-        {serverStatus && (
-          <p className={`text-xs font-medium ${serverStatus.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
-            {serverStatus.text}
-          </p>
         )}
       </section>
 

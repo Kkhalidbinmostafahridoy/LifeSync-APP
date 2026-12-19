@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import bcrypt from 'bcryptjs';
 import crypto from 'node:crypto';
 import express from 'express';
 import fs from 'fs';
@@ -77,9 +78,9 @@ function getGovernanceCtx(employeeId = 'emp_primary') {
 }
 
 function getSafeActor(req: express.Request, fallback = 'Admin'): string {
-  const token = extractBearerToken(req);
-  if (token) {
-    const user = relationalStore.getSessionUser(hashSessionToken(token), new Date().toISOString());
+  const extracted = extractSessionToken(req);
+  if (extracted) {
+    const user = relationalStore.getSessionUser(hashSessionToken(extracted.token), new Date().toISOString());
     if (user?.name) return user.name;
   }
   const raw = typeof req.body?.actor === 'string' ? req.body.actor.trim() : '';
@@ -242,13 +243,17 @@ class NotificationDeliveryWorker {
 
 const notificationWorker = new NotificationDeliveryWorker();
 
-function hashPassword(password: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `${salt}:${derived}`;
+const BCRYPT_ROUNDS = 12;
+const SESSION_COOKIE_NAME = 'lifesync_session';
+
+async function hashPassword(password: string): Promise<string> {
+  return bcrypt.hash(password, BCRYPT_ROUNDS);
 }
 
-function verifyPassword(password: string, storedHash: string): boolean {
+async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
+  if (storedHash.startsWith('$2')) {
+    return bcrypt.compare(password, storedHash);
+  }
   const parts = storedHash.split(':');
   if (parts.length !== 2) return false;
   const [salt, keyHex] = parts;
@@ -257,6 +262,19 @@ function verifyPassword(password: string, storedHash: string): boolean {
   const keyBuf = Buffer.from(keyHex, 'hex');
   if (derived.length !== keyBuf.length) return false;
   return crypto.timingSafeEqual(derived, keyBuf);
+}
+
+function validatePasswordStrength(password: string): string | null {
+  if (password.length < 8) {
+    return 'Password must be at least 8 characters long.';
+  }
+  if (password.length > 128) {
+    return 'Password must be 128 characters or fewer.';
+  }
+  if (!/[A-Za-z]/.test(password) || !/[0-9]/.test(password)) {
+    return 'Password must include at least one letter and one number.';
+  }
+  return null;
 }
 
 function hashSessionToken(token: string): string {
@@ -268,6 +286,60 @@ function extractBearerToken(req: express.Request): string | null {
   if (!header || typeof header !== 'string') return null;
   const match = header.match(/^Bearer\s+(.+)$/i);
   return match ? match[1].trim() : null;
+}
+
+function parseSessionCookie(req: express.Request): string | null {
+  const rawCookie = req.headers.cookie;
+  if (!rawCookie || typeof rawCookie !== 'string') return null;
+  const parts = rawCookie.split(';');
+  for (const part of parts) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = part.slice(0, eqIdx).trim();
+    if (key !== SESSION_COOKIE_NAME) continue;
+    const val = part.slice(eqIdx + 1).trim();
+    if (!val) return null;
+    try {
+      return decodeURIComponent(val);
+    } catch {
+      return val;
+    }
+  }
+  return null;
+}
+
+function extractSessionToken(req: express.Request): { token: string; source: 'bearer' | 'cookie' } | null {
+  const bearer = extractBearerToken(req);
+  if (bearer) return { token: bearer, source: 'bearer' };
+  const cookieToken = parseSessionCookie(req);
+  if (cookieToken) return { token: cookieToken, source: 'cookie' };
+  return null;
+}
+
+function isHttpsRequest(req: express.Request): boolean {
+  if (req.secure) return true;
+  const forwardedProto = req.headers['x-forwarded-proto'];
+  if (typeof forwardedProto === 'string') {
+    const first = forwardedProto.split(',')[0].trim().toLowerCase();
+    if (first === 'https') return true;
+  }
+  return false;
+}
+
+function setSessionCookie(req: express.Request, res: express.Response, token: string): void {
+  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
+  const encoded = encodeURIComponent(token);
+  const attrs = isHttpsRequest(req)
+    ? `Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None; Partitioned`
+    : `Path=/; Max-Age=${maxAgeSec}; HttpOnly; SameSite=Lax`;
+  res.setHeader('Set-Cookie', `${SESSION_COOKIE_NAME}=${encoded}; ${attrs}`);
+}
+
+function clearSessionCookie(req: express.Request, res: express.Response): void {
+  const attrs = isHttpsRequest(req)
+    ? 'Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned'
+    : 'Path=/; Max-Age=0; HttpOnly; SameSite=Lax';
+  res.setHeader('Set-Cookie', `${SESSION_COOKIE_NAME}=; ${attrs}`);
 }
 
 function isAllowedOrigin(origin: string, req: express.Request): boolean {
@@ -295,6 +367,22 @@ function isAllowedOrigin(origin: string, req: express.Request): boolean {
   }
 }
 
+function isSafeCookieMutationRequest(req: express.Request): boolean {
+  if (req.headers['x-requested-with']) return true;
+  const origin = req.headers.origin;
+  if (typeof origin === 'string' && isAllowedOrigin(origin, req)) return true;
+  const referer = req.headers.referer;
+  if (typeof referer === 'string') {
+    try {
+      const refOrigin = new URL(referer).origin;
+      if (isAllowedOrigin(refOrigin, req)) return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 function isValidEmail(email: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
@@ -313,6 +401,7 @@ async function startServer() {
     const origin = req.headers.origin;
     if (origin && isAllowedOrigin(origin, req)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
@@ -348,111 +437,143 @@ async function startServer() {
   }
 
   // Account Auth Endpoints (Sign Up / Sign In / Session Verification / Sign Out)
-  app.post('/api/auth/signup', (req, res) => {
-    const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-    const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    const rawPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+  app.post('/api/auth/signup', async (req, res) => {
+    try {
+      const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+      const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+      const rawPassword = typeof req.body?.password === 'string' ? req.body.password : '';
 
-    if (!rawName || rawName.length < 2) {
-      res.status(400).json({ error: 'Please enter your name (at least 2 characters).' });
-      return;
-    }
-    if (!rawEmail || !isValidEmail(rawEmail)) {
-      res.status(400).json({ error: 'Please enter a valid email address.' });
-      return;
-    }
-    if (rawPassword.length < 6) {
-      res.status(400).json({ error: 'Password must be at least 6 characters long.' });
-      return;
-    }
+      if (!rawName || rawName.length < 2) {
+        res.status(400).json({ error: 'Please enter your full name (at least 2 characters).' });
+        return;
+      }
+      if (!rawEmail || !isValidEmail(rawEmail)) {
+        res.status(400).json({ error: 'Please enter a valid email address.' });
+        return;
+      }
+      const passwordError = validatePasswordStrength(rawPassword);
+      if (passwordError) {
+        res.status(400).json({ error: passwordError });
+        return;
+      }
 
-    const existing = relationalStore.findUserByEmail(rawEmail);
-    if (existing) {
-      res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
-      return;
-    }
+      const existing = relationalStore.findUserByEmail(rawEmail);
+      if (existing) {
+        res.status(409).json({ error: 'An account with this email is already registered. Please sign in.' });
+        return;
+      }
 
-    const nowMs = Date.now();
-    const createdAt = new Date(nowMs).toISOString();
-    const expiresAt = new Date(nowMs + SESSION_TTL_MS).toISOString();
-    const userId = `usr_${crypto.randomUUID()}`;
-    const passwordHash = hashPassword(rawPassword);
+      const nowMs = Date.now();
+      const createdAt = new Date(nowMs).toISOString();
+      const expiresAt = new Date(nowMs + SESSION_TTL_MS).toISOString();
+      const userId = `usr_${crypto.randomUUID()}`;
+      const passwordHash = await hashPassword(rawPassword);
+      const status = 'active';
 
-    relationalStore.createUser({
-      id: userId,
-      name: rawName,
-      email: rawEmail,
-      passwordHash,
-      createdAt,
-    });
+      try {
+        relationalStore.createUser({
+          id: userId,
+          name: rawName,
+          email: rawEmail,
+          passwordHash,
+          createdAt,
+          status,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        if (msg.includes('UNIQUE') || msg.includes('constraint')) {
+          res.status(409).json({ error: 'An account with this email is already registered. Please sign in.' });
+          return;
+        }
+        throw err;
+      }
 
-    const token = crypto.randomBytes(32).toString('hex');
-    relationalStore.createSession({
-      tokenHash: hashSessionToken(token),
-      userId,
-      createdAt,
-      expiresAt,
-    });
-
-    res.status(201).json({
-      token,
-      expiresAt,
-      user: {
-        id: userId,
-        name: rawName,
-        email: rawEmail,
+      const token = crypto.randomBytes(32).toString('hex');
+      relationalStore.createSession({
+        tokenHash: hashSessionToken(token),
+        userId,
         createdAt,
-      },
-    });
+        expiresAt,
+      });
+
+      setSessionCookie(req, res, token);
+      res.status(201).json({
+        token,
+        expiresAt,
+        user: {
+          id: userId,
+          name: rawName,
+          email: rawEmail,
+          createdAt,
+          status,
+        },
+      });
+    } catch (err) {
+      console.error('Signup error:', err);
+      res.status(500).json({ error: 'Could not create account. Please try again.' });
+    }
   });
 
-  app.post('/api/auth/signin', (req, res) => {
-    const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-    const rawPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+  app.post('/api/auth/signin', async (req, res) => {
+    try {
+      const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+      const rawPassword = typeof req.body?.password === 'string' ? req.body.password : '';
 
-    if (!rawEmail || !rawPassword) {
-      res.status(400).json({ error: 'Please enter both email and password.' });
-      return;
+      if (!rawEmail || !isValidEmail(rawEmail) || !rawPassword) {
+        res.status(400).json({ error: 'Please enter a valid email address and password.' });
+        return;
+      }
+
+      const user = relationalStore.findUserByEmail(rawEmail);
+      if (!user || !(await verifyPassword(rawPassword, user.password_hash))) {
+        res.status(401).json({ error: 'Invalid email or password.' });
+        return;
+      }
+
+      if (user.status !== 'active') {
+        res.status(403).json({ error: 'This account is inactive. Please contact an administrator.' });
+        return;
+      }
+
+      const nowMs = Date.now();
+      const createdAt = new Date(nowMs).toISOString();
+      const expiresAt = new Date(nowMs + SESSION_TTL_MS).toISOString();
+      const token = crypto.randomBytes(32).toString('hex');
+
+      relationalStore.createSession({
+        tokenHash: hashSessionToken(token),
+        userId: user.id,
+        createdAt,
+        expiresAt,
+      });
+
+      setSessionCookie(req, res, token);
+      res.json({
+        token,
+        expiresAt,
+        user: {
+          id: user.id,
+          name: user.name,
+          email: user.email,
+          createdAt: user.created_at,
+          status: user.status,
+        },
+      });
+    } catch (err) {
+      console.error('Signin error:', err);
+      res.status(500).json({ error: 'Could not sign in. Please try again.' });
     }
-
-    const user = relationalStore.findUserByEmail(rawEmail);
-    if (!user || !verifyPassword(rawPassword, user.password_hash)) {
-      res.status(401).json({ error: 'Invalid email or password.' });
-      return;
-    }
-
-    const nowMs = Date.now();
-    const createdAt = new Date(nowMs).toISOString();
-    const expiresAt = new Date(nowMs + SESSION_TTL_MS).toISOString();
-    const token = crypto.randomBytes(32).toString('hex');
-
-    relationalStore.createSession({
-      tokenHash: hashSessionToken(token),
-      userId: user.id,
-      createdAt,
-      expiresAt,
-    });
-
-    res.json({
-      token,
-      expiresAt,
-      user: {
-        id: user.id,
-        name: user.name,
-        email: user.email,
-        createdAt: user.created_at,
-      },
-    });
   });
 
   app.get('/api/auth/me', (req, res) => {
-    const token = extractBearerToken(req);
-    if (!token) {
+    const extracted = extractSessionToken(req);
+    if (!extracted) {
       res.status(401).json({ error: 'Not signed in.' });
       return;
     }
-    const user = relationalStore.getSessionUser(hashSessionToken(token), new Date().toISOString());
+    const user = relationalStore.getSessionUser(hashSessionToken(extracted.token), new Date().toISOString());
     if (!user) {
+      clearSessionCookie(req, res);
       res.status(401).json({ error: 'Session expired. Please sign in again.' });
       return;
     }
@@ -460,10 +581,11 @@ async function startServer() {
   });
 
   app.post('/api/auth/signout', (req, res) => {
-    const token = extractBearerToken(req);
-    if (token) {
-      relationalStore.deleteSession(hashSessionToken(token));
+    const extracted = extractSessionToken(req);
+    if (extracted) {
+      relationalStore.deleteSession(hashSessionToken(extracted.token));
     }
+    clearSessionCookie(req, res);
     res.json({ ok: true });
   });
 
@@ -497,6 +619,33 @@ async function startServer() {
       configured: true,
       ...health,
     });
+  });
+
+  // Protect all private LifeSync APIs (Dashboard, Employee data, Attendance, Shifts, Reports, Backups, Notifications)
+  app.use('/api', (req, res, next) => {
+    const extracted = extractSessionToken(req);
+    if (!extracted) {
+      res.status(401).json({ error: 'Authentication required. Please sign in.' });
+      return;
+    }
+    if (
+      extracted.source === 'cookie' &&
+      !['GET', 'HEAD', 'OPTIONS'].includes(req.method) &&
+      !isSafeCookieMutationRequest(req)
+    ) {
+      res.status(403).json({ error: 'Cross-site request blocked.' });
+      return;
+    }
+    const sessionUser = relationalStore.getSessionUser(
+      hashSessionToken(extracted.token),
+      new Date().toISOString(),
+    );
+    if (!sessionUser) {
+      res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+      return;
+    }
+    (req as express.Request & { authUser?: typeof sessionUser }).authUser = sessionUser;
+    next();
   });
 
   app.get('/api/store', (_req, res) => {

@@ -526,7 +526,10 @@ export const TimeAndTasksModule: React.FC<{ mode: 'time' | 'tasks' }> = ({ mode 
                   min={1}
                   max={300}
                   value={goalTargetHours}
-                  onChange={(e) => setGoalTargetHours(Number(e.target.value))}
+                  onChange={(e) => {
+                    const n = Number(e.target.value);
+                    setGoalTargetHours(Number.isFinite(n) && n >= 1 ? n : 1);
+                  }}
                   className="w-20 px-2 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
                   title="Target Hours"
                 />
@@ -645,7 +648,8 @@ export const TimeAndTasksModule: React.FC<{ mode: 'time' | 'tasks' }> = ({ mode 
                         max={720}
                         value={cat.targetDailyMinutes}
                         onChange={(e) => {
-                          const val = Number(e.target.value);
+                          const raw = Number(e.target.value);
+                          const val = Number.isFinite(raw) ? Math.max(10, raw) : cat.targetDailyMinutes;
                           updateStore((prev) => ({
                             ...prev,
                             taskCategories: prev.taskCategories.map((c) =>
@@ -679,8 +683,12 @@ export const TimeAndTasksModule: React.FC<{ mode: 'time' | 'tasks' }> = ({ mode 
                 <label className="block text-xs text-slate-500 mb-1">Daily Target (min)</label>
                 <input
                   type="number"
+                  min={10}
                   value={newCatTarget}
-                  onChange={(e) => setNewCatTarget(Number(e.target.value))}
+                  onChange={(e) => {
+                    const n = Number(e.target.value);
+                    setNewCatTarget(Number.isFinite(n) && n >= 10 ? n : 10);
+                  }}
                   className="px-3 py-1.5 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono w-28"
                 />
               </div>
@@ -918,7 +926,10 @@ export const TimeAndTasksModule: React.FC<{ mode: 'time' | 'tasks' }> = ({ mode 
                           min={0}
                           max={600}
                           value={t.actualMinutes}
-                          onChange={(e) => updateActualMinutes(t.id, Number(e.target.value))}
+                          onChange={(e) => {
+                            const n = Number(e.target.value);
+                            updateActualMinutes(t.id, Number.isFinite(n) && n >= 0 ? n : 0);
+                          }}
                           className="w-14 px-1.5 py-1 text-xs font-mono rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
                           title="Actual minutes spent"
                         />

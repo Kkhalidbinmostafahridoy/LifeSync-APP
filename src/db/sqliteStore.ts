@@ -412,9 +412,11 @@ export class RelationalStore {
         name TEXT NOT NULL,
         email TEXT UNIQUE NOT NULL,
         password_hash TEXT NOT NULL,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active'
       );
       CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
+      CREATE UNIQUE INDEX IF NOT EXISTS ux_users_email_nocase ON users(LOWER(email));
 
       CREATE TABLE IF NOT EXISTS user_sessions (
         token_hash TEXT PRIMARY KEY,
@@ -533,6 +535,11 @@ export class RelationalStore {
       this.db.exec('ALTER TABLE generated_daily_schedules ADD COLUMN schedule_version INTEGER NOT NULL DEFAULT 1');
     }
 
+    const userCols = this.db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
+    if (!userCols.some((c) => c.name === 'status')) {
+      this.db.exec(`ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'`);
+    }
+
     // Seed default departments & primary employee if empty
     const nowIso = new Date().toISOString();
     const deptCnt = this.db.prepare('SELECT COUNT(*) AS cnt FROM departments').get() as { cnt: number };
@@ -567,16 +574,36 @@ export class RelationalStore {
     }
   }
 
-  public createUser(params: { id: string; name: string; email: string; passwordHash: string; createdAt: string }) {
+  public createUser(params: {
+    id: string;
+    name: string;
+    email: string;
+    passwordHash: string;
+    createdAt: string;
+    status?: string;
+  }) {
+    const normalizedEmail = params.email.trim().toLowerCase();
+    const status = params.status || 'active';
     this.db
-      .prepare(`INSERT INTO users (id, name, email, password_hash, created_at) VALUES (?, ?, ?, ?, ?)`)
-      .run(params.id, params.name, params.email, params.passwordHash, params.createdAt);
+      .prepare(
+        `INSERT INTO users (id, name, email, password_hash, created_at, status) VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(params.id, params.name.trim(), normalizedEmail, params.passwordHash, params.createdAt, status);
   }
 
-  public findUserByEmail(email: string): { id: string; name: string; email: string; password_hash: string; created_at: string } | undefined {
+  public findUserByEmail(
+    email: string,
+  ): { id: string; name: string; email: string; password_hash: string; created_at: string; status: string } | undefined {
+    const normalized = email.trim().toLowerCase();
     return this.db
-      .prepare(`SELECT id, name, email, password_hash, created_at FROM users WHERE email = ?`)
-      .get(email) as { id: string; name: string; email: string; password_hash: string; created_at: string } | undefined;
+      .prepare(
+        `SELECT id, name, email, password_hash, created_at, COALESCE(status, 'active') AS status
+           FROM users
+          WHERE LOWER(email) = LOWER(?)`,
+      )
+      .get(normalized) as
+      | { id: string; name: string; email: string; password_hash: string; created_at: string; status: string }
+      | undefined;
   }
 
   public countUsers(): number {
@@ -593,17 +620,22 @@ export class RelationalStore {
       .run(params.tokenHash, params.userId, params.createdAt, params.expiresAt);
   }
 
-  public getSessionUser(tokenHash: string, nowIso: string): { id: string; name: string; email: string; createdAt: string } | undefined {
+  public getSessionUser(
+    tokenHash: string,
+    nowIso: string,
+  ): { id: string; name: string; email: string; createdAt: string; status: string } | undefined {
     const row = this.db
       .prepare(
-        `SELECT u.id, u.name, u.email, u.created_at
+        `SELECT u.id, u.name, u.email, u.created_at, COALESCE(u.status, 'active') AS status
          FROM user_sessions s
          JOIN users u ON u.id = s.user_id
-         WHERE s.token_hash = ? AND s.expires_at > ?`,
+         WHERE s.token_hash = ? AND s.expires_at > ? AND COALESCE(u.status, 'active') = 'active'`,
       )
-      .get(tokenHash, nowIso) as { id: string; name: string; email: string; created_at: string } | undefined;
+      .get(tokenHash, nowIso) as
+      | { id: string; name: string; email: string; created_at: string; status: string }
+      | undefined;
     if (!row) return undefined;
-    return { id: row.id, name: row.name, email: row.email, createdAt: row.created_at };
+    return { id: row.id, name: row.name, email: row.email, createdAt: row.created_at, status: row.status };
   }
 
   public deleteSession(tokenHash: string) {
